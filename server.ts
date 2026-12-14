@@ -72,6 +72,33 @@ interface PersistedState {
 const startedAt = Date.now();
 let requestCount = 0;
 const logs: string[] = [];
+const SESSION_SIGNING_KEY = crypto.randomBytes(32);
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function createAdminSessionToken(): string {
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const exp = String(Date.now() + SESSION_TTL_MS);
+  const payload = `${nonce}.${exp}`;
+  const sig = crypto
+    .createHmac("sha256", SESSION_SIGNING_KEY)
+    .update(payload)
+    .digest("hex");
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminSessionToken(token: string): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [nonce, expStr, sig] = parts;
+  if (!nonce || !expStr || !sig) return false;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || Date.now() > exp) return false;
+  const expected = crypto
+    .createHmac("sha256", SESSION_SIGNING_KEY)
+    .update(`${nonce}.${expStr}`)
+    .digest("hex");
+  return timingSafeMatch(sig, expected);
+}
 
 function addLog(msg: string): void {
   const line = `[${new Date().toISOString()}] ${msg}`;
@@ -142,7 +169,7 @@ function corsHeaders(): Record<string, string> {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Content-Type, Authorization, X-API-Key, X-Admin-Password",
+      "Content-Type, Authorization, X-API-Key, X-Admin-Password, X-Admin-Token",
   };
 }
 
@@ -175,6 +202,8 @@ function isApiAuthorized(req: Request): boolean {
 function isAdminAuthorized(req: Request): boolean {
   const secret = ADMIN_PASSWORD || ENV_API_KEY;
   if (!secret) return true;
+  const tok = (req.headers.get("x-admin-token") || "").trim();
+  if (tok && verifyAdminSessionToken(tok)) return true;
   const hdr = (req.headers.get("x-admin-password") || "").trim();
   const auth = req.headers.get("authorization") || "";
   const bearer = auth.toLowerCase().startsWith("bearer ")
@@ -526,6 +555,25 @@ const server = Bun.serve({
           headers: { "Content-Type": "text/html; charset=utf-8" },
         },
       );
+    }
+
+    // Admin login route (exchanges password for an opaque HMAC session token)
+    if (req.method === "POST" && url.pathname === "/admin/api/login") {
+      const secret = ADMIN_PASSWORD || ENV_API_KEY;
+      if (!secret) {
+        return jsonResponse(200, { token: createAdminSessionToken() });
+      }
+      const body = (await req.json().catch(() => ({}))) as { password?: string };
+      const pw = (body.password || "").trim();
+      if (!pw || !timingSafeMatch(pw, secret)) {
+        return jsonResponse(401, {
+          error: {
+            message: "Invalid password or API key.",
+            type: "authentication_error",
+          },
+        });
+      }
+      return jsonResponse(200, { token: createAdminSessionToken() });
     }
 
     // Admin API routes

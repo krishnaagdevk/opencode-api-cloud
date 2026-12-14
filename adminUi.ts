@@ -246,6 +246,7 @@ export function renderAdminHtml(requiresAuth: boolean): string {
           <span id="autoLabel">Auto-Update: ON</span>
         </button>
         <button id="btnSyncNow" type="button">Sync Models Now</button>
+        <button id="btnLogout" class="secondary ${requiresAuth ? '' : 'hidden'}" type="button">Logout</button>
       </div>
     </header>
 
@@ -337,7 +338,8 @@ export function renderAdminHtml(requiresAuth: boolean): string {
 
 <script>
   const $ = (id) => document.getElementById(id);
-  let adminSecret = sessionStorage.getItem('oc_admin_secret') || '';
+  sessionStorage.removeItem('oc_admin_secret');
+  let adminToken = sessionStorage.getItem('oc_admin_token') || '';
   let currentState = null;
 
   $('baseUrlCode').textContent = location.origin + '/v1';
@@ -357,12 +359,14 @@ export function renderAdminHtml(requiresAuth: boolean): string {
 
   async function api(path, method = 'GET', body) {
     const headers = { 'Content-Type': 'application/json' };
-    if (adminSecret) headers['X-Admin-Password'] = adminSecret;
+    if (adminToken) headers['X-Admin-Token'] = adminToken;
     const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
     if (res.status === 401) {
+      adminToken = '';
+      sessionStorage.removeItem('oc_admin_token');
       $('authGate').classList.remove('hidden');
       $('app').classList.add('hidden');
-      const err = new Error('Invalid password or API key.');
+      const err = new Error('Session expired or unauthorized.');
       err.isAuth = true;
       throw err;
     }
@@ -497,10 +501,22 @@ export function renderAdminHtml(requiresAuth: boolean): string {
   }
 
   async function doLogin() {
-    adminSecret = $('authInput').value.trim();
-    sessionStorage.setItem('oc_admin_secret', adminSecret);
+    const pw = $('authInput').value.trim();
     $('authErr').textContent = '';
     try {
+      const loginRes = await fetch('/admin/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pw }),
+      });
+      if (!loginRes.ok) {
+        $('authErr').textContent = 'Invalid password or API key.';
+        return;
+      }
+      const data = await loginRes.json();
+      adminToken = data.token || '';
+      sessionStorage.setItem('oc_admin_token', adminToken);
+      $('authInput').value = '';
       const st = await api('/admin/api/state');
       renderState(st);
     } catch (e) {
@@ -509,6 +525,12 @@ export function renderAdminHtml(requiresAuth: boolean): string {
   }
 
   $('btnLogin').onclick = doLogin;
+  $('btnLogout').onclick = () => {
+    adminToken = '';
+    sessionStorage.removeItem('oc_admin_token');
+    $('authGate').classList.remove('hidden');
+    $('app').classList.add('hidden');
+  };
   $('authInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') void doLogin();
   });
