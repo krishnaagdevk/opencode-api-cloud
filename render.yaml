@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: opencode-api-cloud
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: MODELS_CACHE_TTL_MS
+        value: "60000"
