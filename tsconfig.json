@@ -8,5 +8,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["server.ts", "adminUi.ts"]
+  "include": ["server.ts", "router.ts", "router.test.ts"]
 }

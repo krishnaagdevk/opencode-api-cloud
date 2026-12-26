@@ -7,5 +7,14 @@ services:
     envVars:
       - key: API_KEY
         generateValue: true
-      - key: MODELS_CACHE_TTL_MS
-        value: "60000"
+      - key: ADMIN_PASSWORD
+        generateValue: true
+      # Optional: add any of these to widen the auto-routing pool.
+      - key: GROQ_API_KEY
+        sync: false
+      - key: CEREBRAS_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

@@ -1,10 +1,22 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { renderAdminHtml } from "./adminUi";
+import {
+  AUTO_MODELS,
+  analyze,
+  healthOf,
+  isChatModel,
+  markFailure,
+  markStart,
+  markSuccess,
+  parseRetryAfter,
+  rank,
+  type StoredModel,
+} from "./router";
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
+const APP_NAME = process.env.APP_NAME || "OpenCode@API Cloud";
 const ENV_API_KEY = (process.env.API_KEY || "").trim();
 const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || ENV_API_KEY).trim();
 const ZEN_AUTH_TOKEN = (process.env.ZEN_AUTH_TOKEN || "public").trim();
@@ -17,7 +29,61 @@ const STATE_FILE = path.join(DATA_DIR, "state.json");
 const DEFAULT_SYNC_INTERVAL_MS = Number(
   process.env.MODELS_SYNC_INTERVAL_MS || 24 * 60 * 60 * 1000,
 );
+// How long a model may take to send its first event before we move on.
+const FIRST_EVENT_TIMEOUT_MS = Number(
+  process.env.FIRST_EVENT_TIMEOUT_MS || 60_000,
+);
+const MAX_ATTEMPTS = 4;
+const USAGE_DAYS = 30;
 const USER_AGENT = "opencode/latest/2.4.5/cli";
+
+interface Provider {
+  id: string;
+  name: string;
+  modelsUrl: string;
+  chatUrl: string;
+  apiKey: string;
+}
+
+// Any OpenAI-compatible provider: set its key and its models join the pool as "<id>/<model>".
+const PROVIDERS: Provider[] = (
+  [
+    ["groq", "Groq", "https://api.groq.com/openai/v1", process.env.GROQ_API_KEY],
+    ["cerebras", "Cerebras", "https://api.cerebras.ai/v1", process.env.CEREBRAS_API_KEY],
+    ["openrouter", "OpenRouter", "https://openrouter.ai/api/v1", process.env.OPENROUTER_API_KEY],
+    [
+      "gemini",
+      "Google Gemini",
+      "https://generativelanguage.googleapis.com/v1beta/openai",
+      process.env.GEMINI_API_KEY,
+    ],
+    [
+      "custom",
+      "Custom",
+      (process.env.CUSTOM_BASE_URL || "").replace(/\/+$/, ""),
+      process.env.CUSTOM_BASE_URL ? process.env.CUSTOM_API_KEY || "none" : "",
+    ],
+  ] as Array<[string, string, string, string | undefined]>
+)
+  .filter(([, , , key]) => key?.trim())
+  .map(([id, name, base, key]) => ({
+    id,
+    name,
+    modelsUrl: `${base}/models`,
+    chatUrl: `${base}/chat/completions`,
+    apiKey: key!.trim(),
+  }));
+if (process.env.OPENCODE_ENABLED !== "false") {
+  PROVIDERS.unshift({
+    id: "opencode",
+    name: "OpenCode",
+    modelsUrl: MODELS_URL,
+    chatUrl: CHAT_URL,
+    apiKey: ZEN_AUTH_TOKEN,
+  });
+}
+const providerOf = (m: StoredModel) =>
+  PROVIDERS.find((p) => p.id === (m.provider ?? "opencode"));
 
 const OPENCODE_GATE_PREFIX =
   "You name conversations so the user can find them later";
@@ -43,21 +109,24 @@ const OPENCODE_OVERRIDE_PROMPT =
 const ALLOWED_ROLES = new Set(["user", "assistant", "system", "tool"]);
 const BASE62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-export interface StoredModel {
-  id: string;
-  name?: string;
-  description?: string;
-  recommended_api?: string;
-  limit?: { context?: number; output?: number };
-  [key: string]: unknown;
-}
-
-export interface StoredApiKey {
+interface StoredApiKey {
   id: string;
   label: string;
   key: string;
   createdAt: string;
   active: boolean;
+  /** Requests per minute / per UTC day. 0 or missing = unlimited. */
+  rpm?: number;
+  rpd?: number;
+}
+
+interface DayUsage {
+  requests: number;
+  errors: number;
+  tokensIn: number;
+  tokensOut: number;
+  models: Record<string, number>;
+  keys: Record<string, number>;
 }
 
 interface PersistedState {
@@ -67,11 +136,28 @@ interface PersistedState {
   lastSyncError: string | null;
   cachedModels: StoredModel[];
   apiKeys: StoredApiKey[];
+  usage: Record<string, DayUsage>;
+}
+
+interface RequestRecord {
+  id: string;
+  time: string;
+  key: string;
+  requested: string;
+  model: string;
+  why: string;
+  status: number;
+  attempts: string[];
+  totalMs: number;
+  ttftMs: number;
+  tokensIn: number;
+  tokensOut: number;
+  tokensPerSec: number;
 }
 
 const startedAt = Date.now();
-let requestCount = 0;
 const logs: string[] = [];
+const requests: RequestRecord[] = [];
 const SESSION_SIGNING_KEY = crypto.randomBytes(32);
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -108,76 +194,95 @@ function addLog(msg: string): void {
 }
 
 function loadState(): PersistedState {
+  let parsed: Partial<PersistedState> = {};
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      const parsed = JSON.parse(
-        fs.readFileSync(STATE_FILE, "utf8"),
-      ) as Partial<PersistedState>;
-      return {
-        autoUpdate: parsed.autoUpdate ?? true,
-        disabledModels: Array.isArray(parsed.disabledModels)
-          ? parsed.disabledModels
-          : [],
-        lastSyncedAt: parsed.lastSyncedAt ?? null,
-        lastSyncError: parsed.lastSyncError ?? null,
-        cachedModels: Array.isArray(parsed.cachedModels)
-          ? parsed.cachedModels
-          : [],
-        apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
-      };
-    }
+    if (fs.existsSync(STATE_FILE))
+      parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
   } catch (err) {
-    addLog(
-      `Failed to load state.json: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    addLog(`Failed to load state.json: ${errText(err)}`);
   }
+  const list = <T>(v: T[] | undefined) => (Array.isArray(v) ? v : []);
   return {
-    autoUpdate: true,
-    disabledModels: [],
-    lastSyncedAt: null,
-    lastSyncError: null,
-    cachedModels: [],
-    apiKeys: [],
+    autoUpdate: parsed.autoUpdate ?? true,
+    disabledModels: list(parsed.disabledModels),
+    lastSyncedAt: parsed.lastSyncedAt ?? null,
+    lastSyncError: parsed.lastSyncError ?? null,
+    cachedModels: list(parsed.cachedModels),
+    apiKeys: list(parsed.apiKeys),
+    usage: parsed.usage ?? {},
   };
 }
 
-function saveState(state: PersistedState): void {
+function saveState(): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+    // Write then rename, so a crash mid-write can't destroy the API keys.
+    fs.writeFileSync(`${STATE_FILE}.tmp`, JSON.stringify(state, null, 2), "utf8");
+    fs.renameSync(`${STATE_FILE}.tmp`, STATE_FILE);
   } catch (err) {
-    addLog(
-      `Failed to save state.json: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    addLog(`Failed to save state.json: ${errText(err)}`);
   }
+}
+
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+function saveSoon(): void {
+  saveTimer ??= setTimeout(() => {
+    saveTimer = null;
+    saveState();
+  }, 3000);
 }
 
 const state = loadState();
 
-function getAllValidApiKeys(): string[] {
-  const keys = state.apiKeys.filter((k) => k.active).map((k) => k.key);
-  if (ENV_API_KEY) keys.push(ENV_API_KEY);
-  return keys;
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
-function getPlaygroundApiKey(): string {
-  return ENV_API_KEY || state.apiKeys.find((k) => k.active)?.key || "";
+function today(): DayUsage {
+  const day = new Date().toISOString().slice(0, 10);
+  if (!state.usage[day]) {
+    state.usage[day] = {
+      requests: 0,
+      errors: 0,
+      tokensIn: 0,
+      tokensOut: 0,
+      models: {},
+      keys: {},
+    };
+    for (const old of Object.keys(state.usage).sort().slice(0, -USAGE_DAYS))
+      delete state.usage[old];
+  }
+  return state.usage[day];
 }
 
 function corsHeaders(): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers":
-      "Content-Type, Authorization, X-API-Key, X-Admin-Password, X-Admin-Token",
+    // OpenAI and Groq SDKs send x-stainless-* headers from browsers.
+    "Access-Control-Allow-Headers": "*, Authorization",
+    "Access-Control-Expose-Headers": "*",
   };
 }
 
-function jsonResponse(status: number, payload: unknown): Response {
+function jsonResponse(
+  status: number,
+  payload: unknown,
+  headers: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { "Content-Type": "application/json", ...corsHeaders() },
+    headers: { "Content-Type": "application/json", ...corsHeaders(), ...headers },
   });
+}
+
+function errorResponse(
+  status: number,
+  message: string,
+  type: string,
+  headers: Record<string, string> = {},
+): Response {
+  return jsonResponse(status, { error: { message, type, code: status } }, headers);
 }
 
 function timingSafeMatch(provided: string, expected: string): boolean {
@@ -186,31 +291,73 @@ function timingSafeMatch(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function isApiAuthorized(req: Request): boolean {
-  const validKeys = getAllValidApiKeys();
-  if (validKeys.length === 0) return true;
+function bearerOf(req: Request): string {
   const auth = req.headers.get("authorization") || "";
-  const bearer = auth.toLowerCase().startsWith("bearer ")
-    ? auth.slice(7).trim()
-    : "";
-  const xApiKey = (req.headers.get("x-api-key") || "").trim();
-  const candidate = bearer || xApiKey;
-  if (!candidate) return false;
-  return validKeys.some((k) => timingSafeMatch(candidate, k));
+  return auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+}
+
+type Caller = Pick<StoredApiKey, "id" | "label" | "rpm" | "rpd">;
+
+/** The key behind a request, or null when it isn't allowed in. */
+function authenticate(req: Request): Caller | null {
+  const active = state.apiKeys.filter((k) => k.active);
+  // Any key ever created locks the API: disabling the last one must not reopen it.
+  if (!ENV_API_KEY && state.apiKeys.length === 0)
+    return { id: "open", label: "No key (open)" };
+  const candidate = bearerOf(req) || (req.headers.get("x-api-key") || "").trim();
+  if (!candidate) return null;
+  if (ENV_API_KEY && timingSafeMatch(candidate, ENV_API_KEY))
+    return { id: "env", label: "Master key" };
+  return active.find((k) => timingSafeMatch(candidate, k.key)) ?? null;
 }
 
 function isAdminAuthorized(req: Request): boolean {
-  const secret = ADMIN_PASSWORD || ENV_API_KEY;
-  if (!secret) return true;
+  if (!ADMIN_PASSWORD) return true;
   const tok = (req.headers.get("x-admin-token") || "").trim();
   if (tok && verifyAdminSessionToken(tok)) return true;
-  const hdr = (req.headers.get("x-admin-password") || "").trim();
-  const auth = req.headers.get("authorization") || "";
-  const bearer = auth.toLowerCase().startsWith("bearer ")
-    ? auth.slice(7).trim()
-    : "";
-  const candidate = hdr || bearer;
-  return Boolean(candidate) && timingSafeMatch(candidate, secret);
+  const candidate =
+    (req.headers.get("x-admin-password") || "").trim() || bearerOf(req);
+  return Boolean(candidate) && timingSafeMatch(candidate, ADMIN_PASSWORD);
+}
+
+const minuteCounts = new Map<string, { minute: number; count: number }>();
+
+/** Counts this request against the key. Returns rate-limit headers, or a 429. */
+function admit(caller: Caller): Record<string, string> | Response {
+  const now = Date.now();
+  const minute = Math.floor(now / 60_000);
+  let win = minuteCounts.get(caller.id);
+  if (!win || win.minute !== minute) win = { minute, count: 0 };
+  const usage = today();
+  const usedToday = usage.keys[caller.id] ?? 0;
+  const minuteReset = Math.ceil(((minute + 1) * 60_000 - now) / 1000);
+  const dayReset = Math.ceil((86_400_000 - (now % 86_400_000)) / 1000);
+
+  if (caller.rpm && win.count >= caller.rpm)
+    return errorResponse(
+      429,
+      `Rate limit reached: ${caller.rpm} requests per minute for this key.`,
+      "rate_limit_error",
+      { "retry-after": String(minuteReset) },
+    );
+  if (caller.rpd && usedToday >= caller.rpd)
+    return errorResponse(
+      429,
+      `Daily limit reached: ${caller.rpd} requests per day for this key.`,
+      "rate_limit_error",
+      { "retry-after": String(dayReset) },
+    );
+
+  win.count++;
+  minuteCounts.set(caller.id, win);
+  usage.keys[caller.id] = usedToday + 1;
+  const headers: Record<string, string> = {};
+  if (caller.rpd) {
+    headers["x-ratelimit-limit-requests"] = String(caller.rpd);
+    headers["x-ratelimit-remaining-requests"] = String(caller.rpd - usedToday - 1);
+    headers["x-ratelimit-reset-requests"] = `${dayReset}s`;
+  }
+  return headers;
 }
 
 function generateSessionId(): string {
@@ -252,94 +399,152 @@ function buildUpstreamHeaders(sesId?: string): Record<string, string> {
   return headers;
 }
 
-async function syncModelsFromUpstream(reason: string): Promise<StoredModel[]> {
-  try {
-    const res = await fetch(MODELS_URL, { headers: buildUpstreamHeaders() });
-    if (!res.ok) throw new Error(`upstream /v1/models returned ${res.status}`);
-    const parsed = (await res.json()) as { data?: unknown[] };
-    const rawList = Array.isArray(parsed?.data) ? parsed.data : [];
-    const free = rawList.filter((el): el is StoredModel => {
-      if (!el || typeof el !== "object") return false;
-      const m = el as Record<string, unknown>;
-      if (typeof m.id !== "string") return false;
-      return m.id.endsWith("-free") || isZeroCostChat(m);
-    });
-    state.cachedModels = free;
-    state.lastSyncedAt = new Date().toISOString();
-    state.lastSyncError = null;
-    saveState(state);
-    addLog(`Synced ${free.length} free models (${reason})`);
-    return free;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    state.lastSyncError = msg;
-    saveState(state);
-    addLog(`Model sync failed (${reason}): ${msg}`);
-    throw err;
+/** Maps each provider's own model fields onto the ones the router reads. */
+function normalizeModel(raw: Record<string, any>, p: Provider): StoredModel | null {
+  if (typeof raw?.id !== "string") return null;
+  if (p.id === "opencode") {
+    const free = raw.id.endsWith("-free") || isZeroCostChat(raw);
+    return free ? ({ ...raw, provider: p.id } as StoredModel) : null;
   }
+  const upstreamId = raw.id.replace(/^models\//, "");
+  if (p.id === "openrouter" && !upstreamId.endsWith(":free")) return null;
+  if (
+    /whisper|tts|speech|embed|guard|moderation|imagen|image|veo|lyria|aqa|rerank|transcri|live|robotics/i.test(
+      upstreamId,
+    )
+  )
+    return null;
+  const params = raw.supported_parameters as string[] | undefined;
+  return {
+    id: `${p.id}/${upstreamId}`,
+    object: "model",
+    owned_by: raw.owned_by ?? p.id,
+    provider: p.id,
+    upstream_id: upstreamId,
+    name: raw.name,
+    description: raw.description,
+    created: raw.created,
+    release_date: raw.created
+      ? new Date(raw.created * 1000).toISOString().slice(0, 10)
+      : undefined,
+    limit: {
+      context: raw.context_window ?? raw.context_length,
+      output: raw.max_completion_tokens,
+    },
+    modalities: raw.architecture?.input_modalities && {
+      input: raw.architecture.input_modalities,
+    },
+    capabilities: params && {
+      tools: { supported: params.includes("tools") },
+      reasoning: { supported: params.includes("reasoning") },
+    },
+  };
 }
 
-async function handleModels(): Promise<Response> {
-  const stale =
-    !state.lastSyncedAt ||
-    Date.now() - Date.parse(state.lastSyncedAt) > DEFAULT_SYNC_INTERVAL_MS;
-
-  if (state.cachedModels.length === 0 || (state.autoUpdate && stale)) {
-    try {
-      await syncModelsFromUpstream("v1/models");
-    } catch (err) {
-      if (state.cachedModels.length === 0) {
-        return jsonResponse(502, {
-          error: {
-            message: `Failed to fetch models: ${err instanceof Error ? err.message : String(err)}`,
-            type: "upstream_error",
-          },
+async function syncModels(reason: string): Promise<void> {
+  const errors: string[] = [];
+  const lists = await Promise.all(
+    PROVIDERS.map(async (p) => {
+      try {
+        const res = await fetch(p.modelsUrl, {
+          headers: upstreamHeaders(p),
+          signal: AbortSignal.timeout(20_000),
         });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const parsed = (await res.json()) as { data?: Record<string, any>[] };
+        const models = (Array.isArray(parsed?.data) ? parsed.data : [])
+          .map((m) => normalizeModel(m, p))
+          .filter((m): m is StoredModel => m !== null);
+        if (models.length === 0) throw new Error("returned no usable models");
+        return models;
+      } catch (err) {
+        errors.push(`${p.name}: ${errText(err)}`);
+        // One provider being down must not drop its known models.
+        return state.cachedModels.filter((m) => providerOf(m) === p);
       }
-    }
-  }
-
-  const disabled = new Set(state.disabledModels);
-  const enabledModels = state.cachedModels.filter((m) => !disabled.has(m.id));
-  return jsonResponse(200, { object: "list", data: enabledModels });
+    }),
+  );
+  state.cachedModels = lists.flat();
+  state.lastSyncError = errors.join("; ") || null;
+  if (errors.length < PROVIDERS.length)
+    state.lastSyncedAt = new Date().toISOString();
+  saveState();
+  addLog(
+    `Model sync (${reason}): ${state.cachedModels.length} models${errors.length ? `, failed: ${state.lastSyncError}` : ""}`,
+  );
 }
 
-function prepareUpstreamBody(rawBody: string): {
-  body: string;
-  clientWantsStream: boolean;
-  modelId: string;
-} {
-  try {
-    const parsed = JSON.parse(rawBody) as Record<string, unknown>;
-    const clientWantsStream = parsed.stream === true;
-    const modelId = typeof parsed.model === "string" ? parsed.model : "";
-    if (Array.isArray(parsed.messages)) {
-      const msgs = parsed.messages.map((m) => {
-        if (!m || typeof m !== "object") return m;
-        const msg = m as Record<string, unknown>;
-        if (typeof msg.role === "string" && !ALLOWED_ROLES.has(msg.role)) {
-          return { ...msg, role: "system" };
-        }
-        return msg;
-      });
-      const first = msgs[0] as Record<string, unknown> | undefined;
-      const hasGate =
-        first?.role === "system" &&
-        typeof first.content === "string" &&
-        first.content.startsWith(OPENCODE_GATE_PREFIX);
-      if (!hasGate) {
-        msgs.unshift(
-          { role: "system", content: OPENCODE_GATE_PROMPT },
-          { role: "system", content: OPENCODE_OVERRIDE_PROMPT },
-        );
-      }
-      parsed.messages = msgs;
+let syncing: Promise<void> | null = null;
+function syncOnce(reason: string): Promise<void> {
+  syncing ??= syncModels(reason).finally(() => {
+    syncing = null;
+  });
+  return syncing;
+}
+
+async function enabledModels(): Promise<StoredModel[]> {
+  if (state.cachedModels.length === 0) await syncOnce("first use");
+  const disabled = new Set(state.disabledModels);
+  return state.cachedModels.filter((m) => !disabled.has(m.id) && providerOf(m));
+}
+
+function autoModelList() {
+  return Object.entries(AUTO_MODELS).map(([id, a]) => ({
+    id,
+    object: "model",
+    created: Math.floor(startedAt / 1000),
+    owned_by: "auto-router",
+    name: id,
+    description: a.description,
+  }));
+}
+
+async function handleModels(id: string): Promise<Response> {
+  const data = [...autoModelList(), ...(await enabledModels())];
+  if (!id) return jsonResponse(200, { object: "list", data });
+  const one = data.find((m) => m.id === id);
+  return one
+    ? jsonResponse(200, one)
+    : errorResponse(404, `Model "${id}" not found.`, "invalid_request_error");
+}
+
+function upstreamHeaders(p: Provider, sesId?: string): Record<string, string> {
+  if (p.id === "opencode") return buildUpstreamHeaders(sesId);
+  return {
+    Authorization: `Bearer ${p.apiKey}`,
+    "Content-Type": "application/json",
+  };
+}
+
+type ChatBody = Record<string, unknown> & { messages: Record<string, unknown>[] };
+
+function buildUpstreamBody(body: ChatBody, model: StoredModel): string {
+  const out: Record<string, unknown> = {
+    ...body,
+    model: model.upstream_id ?? model.id,
+    stream: true, // always stream upstream: gives TTFT, and lets a dead model be spotted early
+    stream_options: { include_usage: true },
+  };
+  if ((model.provider ?? "opencode") === "opencode") {
+    const msgs = body.messages.map((m) =>
+      typeof m.role === "string" && !ALLOWED_ROLES.has(m.role)
+        ? { ...m, role: "system" }
+        : m,
+    );
+    const first = msgs[0];
+    const hasGate =
+      first?.role === "system" &&
+      typeof first.content === "string" &&
+      first.content.startsWith(OPENCODE_GATE_PREFIX);
+    if (!hasGate) {
+      msgs.unshift(
+        { role: "system", content: OPENCODE_GATE_PROMPT },
+        { role: "system", content: OPENCODE_OVERRIDE_PROMPT },
+      );
     }
-    parsed.stream = true;
-    return { body: JSON.stringify(parsed), clientWantsStream, modelId };
-  } catch {
-    return { body: rawBody, clientWantsStream: false, modelId: "" };
+    out.messages = msgs;
   }
+  return JSON.stringify(out);
 }
 
 async function collectSseToJson(
@@ -384,6 +589,7 @@ async function collectSseToJson(
               role?: string;
               content?: string;
               reasoning_content?: string;
+              reasoning?: string;
               tool_calls?: Array<{
                 index?: number;
                 id?: string;
@@ -402,7 +608,7 @@ async function collectSseToJson(
         if (!c) continue;
         if (c.delta?.role) role = c.delta.role;
         if (c.delta?.content) content += c.delta.content;
-        if (c.delta?.reasoning_content) reasoning += c.delta.reasoning_content;
+        reasoning += c.delta?.reasoning_content ?? c.delta?.reasoning ?? "";
         if (c.finish_reason) finishReason = c.finish_reason;
         for (const tc of c.delta?.tool_calls || []) {
           const idx = tc.index ?? 0;
@@ -444,246 +650,579 @@ async function collectSseToJson(
   return out;
 }
 
-async function handleChat(req: Request): Promise<Response> {
-  requestCount++;
-  const rawBody = await req.text();
-  const { body, clientWantsStream, modelId } = prepareUpstreamBody(rawBody);
+interface Failure {
+  status: number;
+  message: string;
+  retryAfterMs: number;
+}
+interface Opened {
+  buffer: string;
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  decoder: TextDecoder;
+  abort: AbortController;
+  startedAt: number;
+}
 
-  if (modelId && state.disabledModels.includes(modelId)) {
-    return jsonResponse(404, {
-      error: {
-        message: `Model "${modelId}" is disabled by admin.`,
-        type: "invalid_request_error",
-      },
-    });
-  }
+function errorOf(payload: any): Failure | null {
+  if (!payload?.error) return null;
+  const e = payload.error;
+  const code = Number(e.code ?? e.status);
+  return {
+    status: code >= 400 && code < 600 ? code : 502,
+    message: String(e.message ?? e),
+    retryAfterMs: 0,
+  };
+}
 
-  const sesId = generateSessionId();
-  addLog(
-    `POST /v1/chat/completions model=${modelId || "?"} stream=${clientWantsStream}`,
-  );
-
-  let upstreamRes: Response;
+/** Calls one model and waits for its first real event, while failing over is still possible. */
+async function openModel(
+  model: StoredModel,
+  body: ChatBody,
+  sesId: string,
+  clientSignal: AbortSignal,
+): Promise<Opened | Failure> {
+  const provider = providerOf(model)!;
+  const abort = new AbortController();
+  const onClientGone = () => abort.abort();
+  clientSignal.addEventListener("abort", onClientGone, { once: true });
+  const timer = setTimeout(() => abort.abort(), FIRST_EVENT_TIMEOUT_MS);
+  const started = Date.now();
+  const fail = (status: number, message: string, retryAfterMs = 0): Failure => {
+    abort.abort();
+    return { status, message, retryAfterMs };
+  };
   try {
-    upstreamRes = await fetch(CHAT_URL, {
+    const res = await fetch(provider.chatUrl, {
       method: "POST",
-      headers: buildUpstreamHeaders(sesId),
-      body,
+      headers: upstreamHeaders(provider, sesId),
+      body: buildUpstreamBody(body, model),
+      signal: abort.signal,
     });
+    if (!res.ok || !res.body) {
+      const text = await res.text();
+      let message = text.slice(0, 500) || `HTTP ${res.status}`;
+      try {
+        message = errorOf(JSON.parse(text))?.message ?? message;
+      } catch {}
+      return fail(
+        res.ok ? 502 : res.status,
+        message,
+        parseRetryAfter(res.headers.get("retry-after")),
+      );
+    }
+    const decoder = new TextDecoder();
+    if (!(res.headers.get("content-type") || "").includes("text/event-stream")) {
+      // Upstream ignored stream:true. Re-shape the JSON as one event so the rest of the path is the same.
+      const json = (await res.json()) as any;
+      const err = errorOf(json);
+      if (err) return fail(err.status, err.message);
+      const choices = (json.choices ?? []).map((c: any) => ({
+        index: c.index ?? 0,
+        finish_reason: c.finish_reason ?? "stop",
+        delta: {
+          ...c.message,
+          tool_calls: c.message?.tool_calls?.map((t: any, i: number) => ({ index: i, ...t })),
+        },
+      }));
+      if (!choices.length) return fail(502, "Upstream returned no choices");
+      const chunk = { ...json, object: "chat.completion.chunk", choices };
+      return {
+        buffer: `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
+        reader: null,
+        decoder,
+        abort,
+        startedAt: started,
+      };
+    }
+    const reader = res.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const first = buffer.match(/^data:(.*)\r?\n/m)?.[1]?.trim();
+      if (first !== undefined) {
+        if (first === "[DONE]") return fail(502, "Upstream sent an empty response");
+        try {
+          const err = errorOf(JSON.parse(first));
+          if (err) return fail(err.status, err.message);
+        } catch {}
+        return { buffer, reader, decoder, abort, startedAt: started };
+      }
+      if (done) return fail(502, "Upstream closed without answering");
+    }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    addLog(`Upstream error: ${msg}`);
-    return jsonResponse(502, {
-      error: {
-        message: `Upstream request failed: ${msg}`,
-        type: "upstream_error",
-      },
-    });
+    if (clientSignal.aborted) return fail(499, "Client closed the request");
+    return abort.signal.aborted
+      ? fail(504, `No answer within ${FIRST_EVENT_TIMEOUT_MS / 1000}s`)
+      : fail(502, `Upstream request failed: ${errText(err)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface Meter {
+  firstTokenAt: number;
+  chars: number;
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  error?: Failure;
+  clientGone: boolean;
+}
+
+/** Relays an opened stream to the client while measuring it. onEnd runs exactly once. */
+function relay(
+  up: Opened,
+  keepUsage: boolean,
+  onEnd: (m: Meter) => void,
+): { stream: ReadableStream<Uint8Array>; meter: Meter } {
+  const meter: Meter = { firstTokenAt: 0, chars: 0, clientGone: false };
+  const encoder = new TextEncoder();
+
+  const readLine = (line: string): boolean => {
+    if (!line.startsWith("data:")) return true;
+    let d: any;
+    try {
+      d = JSON.parse(line.slice(5));
+    } catch {
+      return true;
+    }
+    meter.error ??= errorOf(d) ?? undefined;
+    if (d.usage) meter.usage = d.usage;
+    const delta = d.choices?.[0]?.delta;
+    if (delta) {
+      const n =
+        (delta.content?.length ?? 0) +
+        (delta.reasoning_content ?? delta.reasoning ?? "").length +
+        (delta.tool_calls ? JSON.stringify(delta.tool_calls).length : 0);
+      if (n) meter.firstTokenAt ||= Date.now();
+      meter.chars += n;
+    }
+    // Clients that didn't ask for usage may index choices[0] on every chunk; don't send them an empty one.
+    return keepUsage || !(d.usage && d.choices?.length === 0);
+  };
+
+  async function* pump() {
+    let buf = up.buffer;
+    try {
+      while (true) {
+        const cut = buf.lastIndexOf("\n") + 1;
+        if (cut) {
+          const out = buf.slice(0, cut).split("\n").filter(readLine).join("\n");
+          buf = buf.slice(cut);
+          if (out) yield encoder.encode(out);
+        }
+        const chunk = await up.reader?.read();
+        if (!chunk || chunk.done) break;
+        buf += up.decoder.decode(chunk.value, { stream: true });
+      }
+      if (buf && readLine(buf)) yield encoder.encode(`${buf}\n\n`);
+    } catch (err) {
+      if (!meter.clientGone) {
+        meter.error = {
+          status: 502,
+          message: `Upstream dropped mid-answer: ${errText(err)}`,
+          retryAfterMs: 0,
+        };
+        yield encoder.encode(
+          `data: ${JSON.stringify({ error: { message: meter.error.message, type: "upstream_error", code: 502 } })}\n\n`,
+        );
+      }
+    } finally {
+      up.abort.abort();
+      onEnd(meter);
+    }
   }
 
-  const ct = upstreamRes.headers.get("content-type") || "application/json";
-  if (
-    !clientWantsStream &&
-    upstreamRes.ok &&
-    ct.includes("text/event-stream") &&
-    upstreamRes.body
-  ) {
-    const assembled = await collectSseToJson(upstreamRes.body);
-    return jsonResponse(upstreamRes.status, assembled);
-  }
-
-  const outHeaders = new Headers(corsHeaders());
-  outHeaders.set("Content-Type", ct);
-  return new Response(upstreamRes.body, {
-    status: upstreamRes.status,
-    headers: outHeaders,
+  const gen = pump();
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(c) {
+      const { value, done } = await gen.next();
+      if (done) c.close();
+      else c.enqueue(value);
+    },
+    async cancel() {
+      meter.clientGone = true;
+      up.abort.abort(); // unblocks a pending read, so return() can finish
+      await gen.return(undefined);
+    },
   });
+  return { stream, meter };
+}
+
+// Keeps a conversation on the model that started it. Insertion-ordered, so the oldest entry is dropped first.
+const sticky = new Map<string, string>();
+function conversationKey(body: ChatBody, caller: Caller): string {
+  const first = body.messages.find((m) => m.role === "user")?.content;
+  return crypto
+    .createHash("sha1")
+    .update(`${caller.id}\0${body.model}\0${JSON.stringify(first ?? "")}`)
+    .digest("hex");
+}
+
+async function handleChat(req: Request, caller: Caller): Promise<Response> {
+  let body: ChatBody;
+  try {
+    body = await req.json();
+  } catch {
+    return errorResponse(400, "Request body is not valid JSON.", "invalid_request_error");
+  }
+  if (
+    !Array.isArray(body?.messages) ||
+    body.messages.length === 0 ||
+    body.messages.some((m) => !m || typeof m !== "object")
+  )
+    return errorResponse(
+      400,
+      "`messages` must be a non-empty array of message objects.",
+      "invalid_request_error",
+    );
+  if (body.model === undefined || body.model === "") body.model = "auto";
+  const requested = String(body.model);
+  const isAuto = Object.hasOwn(AUTO_MODELS, requested);
+
+  const limits = admit(caller);
+  if (limits instanceof Response) return limits;
+
+  const begun = Date.now();
+  const requestId = `req_${crypto.randomUUID().replaceAll("-", "")}`;
+  const attempts: string[] = [];
+  let why = "model chosen by client";
+
+  const finish = (status: number, model: string, m?: Meter, openedAt = begun) => {
+    const end = Date.now();
+    const u = today();
+    const tokensOut = m?.usage?.completion_tokens ?? Math.ceil((m?.chars ?? 0) / 4);
+    const tokensIn = m ? (m.usage?.prompt_tokens ?? 0) : 0;
+    const genSec = m?.firstTokenAt ? (end - m.firstTokenAt) / 1000 : 0;
+    u.requests++;
+    if (status >= 400 && status !== 499) u.errors++;
+    u.tokensIn += tokensIn;
+    u.tokensOut += tokensOut;
+    if (model) u.models[model] = (u.models[model] ?? 0) + 1;
+    requests.unshift({
+      id: requestId,
+      time: new Date(begun).toISOString(),
+      key: caller.label,
+      requested,
+      model,
+      why,
+      status,
+      attempts,
+      totalMs: end - begun,
+      ttftMs: m?.firstTokenAt ? m.firstTokenAt - openedAt : 0,
+      tokensIn,
+      tokensOut,
+      tokensPerSec: genSec > 0.05 ? Math.round(tokensOut / genSec) : 0,
+    });
+    requests.length = Math.min(requests.length, 200);
+    saveSoon();
+  };
+
+  const models = await enabledModels();
+  let queue: StoredModel[];
+  let convo = "";
+  if (isAuto) {
+    const needs = analyze(body);
+    convo = conversationKey(body, caller);
+    const ranked = rank(models, needs, sticky.get(convo));
+    why = needs.why;
+    queue = ranked.ready;
+    if (queue.length === 0) {
+      const cooling = ranked.fitting.map((m) => healthOf(m.id));
+      if (cooling.length === 0) {
+        finish(400, "");
+        return errorResponse(
+          400,
+          `No enabled model can take this request (~${needs.tokens} tokens${needs.vision ? ", image input" : ""}${needs.tools ? ", tools" : ""}).`,
+          "invalid_request_error",
+        );
+      }
+      const wait = Math.min(...cooling.map((h) => h.cooldownUntil)) - Date.now();
+      const status = cooling.some((h) => h.cooldownStatus === 429) ? 429 : 503;
+      finish(status, "");
+      return errorResponse(
+        status,
+        "Every suitable model is resting after errors or rate limits. Retry shortly.",
+        status === 429 ? "rate_limit_error" : "upstream_error",
+        { "retry-after": String(Math.max(1, Math.ceil(wait / 1000))) },
+      );
+    }
+  } else {
+    const model = models.find((m) => m.id === requested && isChatModel(m));
+    if (!model) {
+      finish(404, "");
+      return errorResponse(
+        404,
+        `Model "${requested}" does not exist or is disabled. See GET /v1/models, or use "auto".`,
+        "invalid_request_error",
+      );
+    }
+    queue = [model];
+  }
+
+  const wantsStream = body.stream === true;
+  const wantsUsage =
+    !wantsStream ||
+    (body.stream_options as { include_usage?: boolean } | undefined)
+      ?.include_usage === true;
+  const sesId = generateSessionId();
+  const limitedProviders = new Map<string, number>();
+  let last: Failure = { status: 502, message: "No attempt made", retryAfterMs: 0 };
+
+  while (queue.length && attempts.length < MAX_ATTEMPTS) {
+    const model = queue.shift()!;
+    attempts.push(model.id);
+    markStart(model.id);
+    const up = await openModel(model, body, sesId, req.signal);
+
+    if ("status" in up) last = up;
+    else {
+      const headers: Record<string, string> = {
+        ...limits,
+        "x-request-id": requestId,
+        "x-routed-model": model.id,
+        "x-route-reason": why,
+        "x-route-attempts": String(attempts.length),
+      };
+      const { stream, meter } = relay(up, wantsUsage, (m) => {
+        if (m.clientGone) return finish(499, model.id, m, up.startedAt);
+        if (m.error) markFailure(model.id, m.error.status);
+        else markSuccess(model.id, m.firstTokenAt ? m.firstTokenAt - up.startedAt : 0);
+        // A buffered answer that broke is retried below, so it isn't this request's outcome yet.
+        if (wantsStream || !m.error)
+          finish(m.error?.status ?? 200, model.id, m, up.startedAt);
+      });
+      if (isAuto) {
+        sticky.delete(convo);
+        sticky.set(convo, model.id);
+        if (sticky.size > 500) sticky.delete(sticky.keys().next().value!);
+      }
+      if (wantsStream)
+        return new Response(stream, {
+          headers: {
+            ...corsHeaders(),
+            ...headers,
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+          },
+        });
+      const answer = await collectSseToJson(stream);
+      if (!meter.error) return jsonResponse(200, answer, headers);
+      last = meter.error;
+    }
+
+    if (req.signal.aborted) {
+      finish(499, model.id);
+      return errorResponse(499, "Client closed the request.", "client_closed");
+    }
+    if ("status" in up) markFailure(model.id, last.status, last.retryAfterMs);
+    addLog(`${model.id} failed (${last.status}): ${last.message.slice(0, 200)}`);
+
+    if (last.status === 429) {
+      // Quotas are often shared across a provider's models: try others first, and stop after two refusals.
+      const pid = model.provider ?? "opencode";
+      const hits = (limitedProviders.get(pid) ?? 0) + 1;
+      limitedProviders.set(pid, hits);
+      const same = queue.filter((m) => (m.provider ?? "opencode") === pid);
+      queue = queue.filter((m) => !same.includes(m)).concat(hits < 2 ? same : []);
+    }
+  }
+
+  finish(last.status, attempts.at(-1) ?? "");
+  const extra: Record<string, string> = { ...limits, "x-request-id": requestId };
+  if (last.retryAfterMs)
+    extra["retry-after"] = String(Math.ceil(last.retryAfterMs / 1000));
+  return errorResponse(
+    last.status,
+    isAuto && attempts.length > 1
+      ? `Tried ${attempts.join(", ")}. Last error: ${last.message}`
+      : last.message,
+    last.status === 429
+      ? "rate_limit_error"
+      : last.status < 500
+        ? "invalid_request_error"
+        : "upstream_error",
+    extra,
+  );
 }
 
 function getAdminStatePayload() {
   const disabled = new Set(state.disabledModels);
+  const enabled = state.cachedModels.filter((m) => !disabled.has(m.id) && providerOf(m));
+  const now = Date.now();
   return {
-    uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-    requestCount,
+    uptimeSeconds: Math.floor((now - startedAt) / 1000),
     autoUpdate: state.autoUpdate,
     syncIntervalHours: Math.round(DEFAULT_SYNC_INTERVAL_MS / 3600000),
     lastSyncedAt: state.lastSyncedAt,
     lastSyncError: state.lastSyncError,
     hasEnvApiKey: Boolean(ENV_API_KEY),
-    playgroundApiKey: getPlaygroundApiKey(),
-    apiKeys: state.apiKeys,
-    models: state.cachedModels.map((m) => ({
-      ...m,
-      enabled: !disabled.has(m.id),
-    })),
+    adminOpen: !ADMIN_PASSWORD,
+    apiOpen: !ENV_API_KEY && state.apiKeys.length === 0,
+    providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name })),
+    apiKeys: state.apiKeys.map((k) => ({ ...k, usedToday: today().keys[k.id] ?? 0 })),
+    usage: state.usage,
+    requests,
     logs,
+    autoModels: autoModelList().map((a) => ({
+      id: a.id,
+      description: a.description,
+      ranking: rank(enabled, {
+        ...analyze({ model: a.id, messages: [] }),
+        kind: AUTO_MODELS[a.id].kind ?? "general",
+      }).ready.slice(0, 5).map((m) => m.id),
+    })),
+    models: state.cachedModels.filter(providerOf).map((m) => {
+      const h = healthOf(m.id);
+      return {
+        id: m.id,
+        name: m.name,
+        description: m.description,
+        provider: providerOf(m)!.name,
+        context: m.limit?.context,
+        tools: m.capabilities?.tools?.supported,
+        reasoning: m.capabilities?.reasoning?.supported,
+        vision: m.modalities?.input?.some((x) => x.startsWith("image")),
+        chat: isChatModel(m),
+        enabled: !disabled.has(m.id),
+        cooldownSeconds: Math.max(0, Math.ceil((h.cooldownUntil - now) / 1000)),
+        cooldownStatus: h.cooldownStatus,
+        ttftMs: Math.round(h.ttftMs),
+      };
+    }),
   };
 }
 
-// Daily background auto-sync when autoUpdate is enabled
-setInterval(() => {
-  if (state.autoUpdate) {
-    void syncModelsFromUpstream("daily-schedule").catch(() => undefined);
-  }
-}, DEFAULT_SYNC_INTERVAL_MS);
+const limitOf = (v: unknown) => Math.max(0, Math.floor(Number(v) || 0));
 
-// Initial warm sync on boot
-if (state.cachedModels.length === 0 || state.autoUpdate) {
-  void syncModelsFromUpstream("startup").catch(() => undefined);
-}
+/** Admin actions. Each mutates state; the caller returns the fresh payload. */
+const adminActions: Record<string, (body: Record<string, any>) => unknown> = {
+  sync: () => syncOnce("manual"),
+  "toggle-auto": () => {
+    state.autoUpdate = !state.autoUpdate;
+    addLog(`Auto-update models toggled ${state.autoUpdate ? "ON" : "OFF"}`);
+  },
+  "toggle-model": ({ id }) => {
+    if (!state.cachedModels.some((m) => m.id === id)) return;
+    const idx = state.disabledModels.indexOf(id);
+    if (idx >= 0) state.disabledModels.splice(idx, 1);
+    else state.disabledModels.push(id);
+    addLog(`Model ${id} ${idx >= 0 ? "enabled" : "disabled"} by admin`);
+  },
+  "keys/create": ({ label, rpm, rpd }) => {
+    const entry: StoredApiKey = {
+      id: crypto.randomUUID(),
+      label:
+        String(label ?? "").trim().slice(0, 80) || `Key ${state.apiKeys.length + 1}`,
+      key: `sk-opencode-${crypto.randomBytes(16).toString("hex")}`,
+      createdAt: new Date().toISOString(),
+      active: true,
+      rpm: limitOf(rpm),
+      rpd: limitOf(rpd),
+    };
+    state.apiKeys.push(entry);
+    addLog(`Created API key "${entry.label}"`);
+  },
+  "keys/toggle": ({ id }) => {
+    const item = state.apiKeys.find((k) => k.id === id);
+    if (!item) return;
+    item.active = !item.active;
+    addLog(`API key "${item.label}" ${item.active ? "enabled" : "disabled"}`);
+  },
+  "keys/delete": ({ id }) => {
+    const idx = state.apiKeys.findIndex((k) => k.id === id);
+    if (idx < 0) return;
+    const [removed] = state.apiKeys.splice(idx, 1);
+    addLog(`Revoked API key "${removed.label}"`);
+  },
+  "logs/clear": () => {
+    logs.length = 0;
+    requests.length = 0;
+  },
+};
+
+const escapeHtml = (s: string) =>
+  s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+const consoleHtml = fs
+  .readFileSync(new URL("./console.html", import.meta.url), "utf8")
+  .replaceAll("{{APP_NAME}}", () => escapeHtml(APP_NAME));
+
+setInterval(() => {
+  if (state.autoUpdate) void syncOnce("schedule");
+}, DEFAULT_SYNC_INTERVAL_MS);
+if (state.cachedModels.length === 0 || state.autoUpdate) void syncOnce("startup");
+
+for (const sig of ["SIGINT", "SIGTERM"] as const)
+  process.on(sig, () => {
+    saveState(); // usage is saved on a delay; don't lose the last few seconds
+    process.exit(0);
+  });
 
 const server = Bun.serve({
   hostname: HOST,
   port: PORT,
   idleTimeout: 255,
+  error(err) {
+    addLog(`Unhandled error: ${errText(err)}`);
+    return errorResponse(500, "Internal server error.", "server_error");
+  },
   async fetch(req) {
     const url = new URL(req.url);
-    if (req.method === "OPTIONS") {
+    // The Groq SDK calls /openai/v1/*; accept it so only the base URL has to change.
+    const route = url.pathname.replace(/^\/openai(?=\/v1\/)/, "");
+    if (req.method === "OPTIONS")
       return new Response(null, { status: 204, headers: corsHeaders() });
-    }
-    if (req.method === "GET" && url.pathname === "/health") {
+    if (req.method === "GET" && route === "/health")
       return jsonResponse(200, { status: "ok", service: "opencode-api-cloud" });
-    }
-    if (
-      req.method === "GET" &&
-      (url.pathname === "/" || url.pathname === "/admin")
-    ) {
-      return new Response(
-        renderAdminHtml(Boolean(ADMIN_PASSWORD || ENV_API_KEY)),
-        {
-          status: 200,
-          headers: { "Content-Type": "text/html; charset=utf-8" },
+    if (req.method === "GET" && (route === "/" || route === "/admin"))
+      return new Response(consoleHtml, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "X-Frame-Options": "DENY",
         },
-      );
-    }
+      });
 
-    // Admin login route (exchanges password for an opaque HMAC session token)
-    if (req.method === "POST" && url.pathname === "/admin/api/login") {
-      const secret = ADMIN_PASSWORD || ENV_API_KEY;
-      if (!secret) {
-        return jsonResponse(200, { token: createAdminSessionToken() });
-      }
-      const body = (await req.json().catch(() => ({}))) as { password?: string };
-      const pw = (body.password || "").trim();
-      if (!pw || !timingSafeMatch(pw, secret)) {
-        return jsonResponse(401, {
-          error: {
-            message: "Invalid password or API key.",
-            type: "authentication_error",
-          },
-        });
+    // Exchanges the password for an opaque HMAC session token.
+    if (req.method === "POST" && route === "/admin/api/login") {
+      const body = (await req.json().catch(() => ({}))) as { password?: unknown };
+      const pw = String(body?.password ?? "").trim();
+      if (ADMIN_PASSWORD && !timingSafeMatch(pw, ADMIN_PASSWORD)) {
+        await Bun.sleep(500); // slows password guessing
+        return errorResponse(401, "Invalid password or API key.", "authentication_error");
       }
       return jsonResponse(200, { token: createAdminSessionToken() });
     }
 
-    // Admin API routes
-    if (url.pathname.startsWith("/admin/api/")) {
-      if (!isAdminAuthorized(req)) {
-        return jsonResponse(401, {
-          error: {
-            message: "Unauthorized admin request",
-            type: "authentication_error",
-          },
-        });
-      }
-      if (req.method === "GET" && url.pathname === "/admin/api/state") {
+    if (route.startsWith("/admin/api/")) {
+      if (!isAdminAuthorized(req))
+        return errorResponse(401, "Unauthorized admin request", "authentication_error");
+      const name = route.slice("/admin/api/".length);
+      if (req.method === "GET" && name === "state")
+        return jsonResponse(200, getAdminStatePayload());
+      // The playground uses the admin session, so no API key has to reach the page.
+      if (req.method === "POST" && name === "chat")
+        return handleChat(req, { id: "playground", label: "Playground" });
+      if (req.method === "POST" && Object.hasOwn(adminActions, name)) {
+        const body = (await req.json().catch(() => null)) ?? {};
+        await adminActions[name](body as Record<string, any>);
+        saveState();
         return jsonResponse(200, getAdminStatePayload());
       }
-      if (req.method === "POST" && url.pathname === "/admin/api/sync") {
-        await syncModelsFromUpstream("manual");
-        return jsonResponse(200, getAdminStatePayload());
-      }
-      if (req.method === "POST" && url.pathname === "/admin/api/toggle-auto") {
-        state.autoUpdate = !state.autoUpdate;
-        saveState(state);
-        addLog(`Auto-update models toggled ${state.autoUpdate ? "ON" : "OFF"}`);
-        return jsonResponse(200, getAdminStatePayload());
-      }
-      if (req.method === "POST" && url.pathname === "/admin/api/toggle-model") {
-        const body = (await req.json()) as { id?: string };
-        if (body.id) {
-          const idx = state.disabledModels.indexOf(body.id);
-          if (idx >= 0) state.disabledModels.splice(idx, 1);
-          else state.disabledModels.push(body.id);
-          saveState(state);
-          addLog(
-            `Model ${body.id} ${idx >= 0 ? "enabled" : "disabled"} by admin`,
-          );
-        }
-        return jsonResponse(200, getAdminStatePayload());
-      }
-      if (req.method === "POST" && url.pathname === "/admin/api/keys/create") {
-        const body = (await req.json().catch(() => ({}))) as { label?: string };
-        const label =
-          (body.label || "").trim() || `Key ${state.apiKeys.length + 1}`;
-        const entry: StoredApiKey = {
-          id: crypto.randomUUID(),
-          label,
-          key: `sk-opencode-${crypto.randomBytes(16).toString("hex")}`,
-          createdAt: new Date().toISOString(),
-          active: true,
-        };
-        state.apiKeys.push(entry);
-        saveState(state);
-        addLog(`Created API key "${label}"`);
-        return jsonResponse(200, getAdminStatePayload());
-      }
-      if (req.method === "POST" && url.pathname === "/admin/api/keys/toggle") {
-        const body = (await req.json()) as { id?: string };
-        const item = state.apiKeys.find((k) => k.id === body.id);
-        if (item) {
-          item.active = !item.active;
-          saveState(state);
-          addLog(
-            `API key "${item.label}" ${item.active ? "enabled" : "disabled"}`,
-          );
-        }
-        return jsonResponse(200, getAdminStatePayload());
-      }
-      if (req.method === "POST" && url.pathname === "/admin/api/keys/delete") {
-        const body = (await req.json()) as { id?: string };
-        const idx = state.apiKeys.findIndex((k) => k.id === body.id);
-        if (idx >= 0) {
-          const [removed] = state.apiKeys.splice(idx, 1);
-          saveState(state);
-          addLog(`Revoked API key "${removed.label}"`);
-        }
-        return jsonResponse(200, getAdminStatePayload());
-      }
-      if (req.method === "POST" && url.pathname === "/admin/api/logs/clear") {
-        logs.length = 0;
-        return jsonResponse(200, getAdminStatePayload());
-      }
-      return jsonResponse(404, {
-        error: { message: "Unknown admin endpoint" },
-      });
+      return errorResponse(404, "Unknown admin endpoint", "not_found_error");
     }
 
-    // OpenAI-compatible API routes
-    if (!isApiAuthorized(req)) {
-      return jsonResponse(401, {
-        error: {
-          message: "Invalid or missing API key",
-          type: "authentication_error",
-        },
-      });
-    }
-    if (req.method === "GET" && url.pathname === "/v1/models") {
-      return handleModels();
-    }
-    if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
-      return handleChat(req);
-    }
-    return jsonResponse(404, {
-      error: {
-        message: `Not found: ${req.method} ${url.pathname}`,
-        type: "not_found_error",
-      },
-    });
+    const caller = authenticate(req);
+    if (!caller)
+      return errorResponse(401, "Invalid or missing API key", "authentication_error");
+    if (req.method === "GET" && /^\/v1\/models(\/|$)/.test(route))
+      return handleModels(decodeURIComponent(route.slice("/v1/models/".length)));
+    if (req.method === "POST" && route === "/v1/chat/completions")
+      return handleChat(req, caller);
+    return errorResponse(404, `Not found: ${req.method} ${url.pathname}`, "not_found_error");
   },
 });
 
 addLog(`[opencode-api-cloud] listening on http://${HOST}:${server.port}`);
+addLog(`  providers: ${PROVIDERS.map((p) => p.name).join(", ") || "none configured"}`);
 addLog(
-  `  auth: ${getAllValidApiKeys().length > 0 ? "enabled" : "open (create an API key in Admin Panel or set API_KEY)"}`,
+  `  auth: ${ENV_API_KEY || state.apiKeys.length ? "enabled" : "open (create an API key or set API_KEY)"}`,
 );

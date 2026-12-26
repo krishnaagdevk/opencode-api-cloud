@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<title>{{APP_NAME}} console</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f6f7f9, #101216);
+    --surface: light-dark(#ffffff, #181b21);
+    --raised: light-dark(#eef0f4, #22262e);
+    --line: light-dark(#dde1e8, #2d323c);
+    --control: light-dark(#868d9b, #6c7484);
+    --text: light-dark(#14171d, #eceef2);
+    --muted: light-dark(#596172, #9ba3b3);
+    --accent: light-dark(#2456d6, #86a8ff);
+    --on-accent: light-dark(#ffffff, #0d1430);
+    --tint: light-dark(#e8eefd, #1f2a49);
+    --good: light-dark(#17693f, #6fd39c);
+    --bad: light-dark(#b3261e, #ff9b91);
+    --warn: light-dark(#855000, #f0be63);
+    --mono: ui-monospace, "Cascadia Code", SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  h1, h2, h3, p, ul, dl, dd, fieldset { margin: 0; padding: 0; }
+  h1 { font-size: 22px; font-weight: 650; letter-spacing: -.015em; text-wrap: balance; }
+  h2 { font-size: 16px; font-weight: 650; }
+  fieldset { border: 0; min-inline-size: 0; }
+  legend { padding: 0; }
+  code, pre, .mono { font-family: var(--mono); font-size: 13px; }
+  a { color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .bad { color: var(--bad); } .good { color: var(--good); } .warn { color: var(--warn); }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .between { justify-content: space-between; }
+  .stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-content: start; min-inline-size: 0; }
+  .sr { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+  button, .btn {
+    font: inherit; font-size: 14px; font-weight: 550; cursor: pointer; min-block-size: 36px; padding: 6px 14px;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: var(--raised); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.primary:hover:not(:disabled) { background: color-mix(in oklab, var(--accent) 88%, var(--text)); }
+  button.quiet { border-color: transparent; background: none; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  input, select, textarea {
+    font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--control); border-radius: 8px;
+    padding: 7px 11px; min-block-size: 38px; inline-size: 100%; min-inline-size: 0;
+  }
+  input[type=radio], input[type=checkbox] { inline-size: 16px; block-size: 16px; min-block-size: 0; margin: 0; accent-color: var(--accent); flex: none; }
+  label.field { display: grid; gap: 5px; font-size: 13px; font-weight: 550; }
+  textarea { resize: vertical; }
+
+  /* Shell */
+  #app { display: grid; grid-template-columns: 216px minmax(0, 1fr); min-block-size: 100dvh; }
+  .side { border-inline-end: 1px solid var(--line); background: var(--surface); padding: 18px 12px; display: flex; flex-direction: column; gap: 20px; position: sticky; inset-block-start: 0; block-size: 100dvh; }
+  .brand { font-weight: 700; letter-spacing: -.01em; padding-inline: 10px; overflow-wrap: anywhere; }
+  .side ul { list-style: none; display: grid; gap: 2px; }
+  .side a { display: block; padding: 8px 10px; border-radius: 8px; text-decoration: none; color: var(--muted); font-weight: 550; font-size: 14px; }
+  .side a:hover { color: var(--text); background: var(--raised); }
+  .side a[aria-current] { color: var(--accent); background: var(--tint); }
+  .side footer { margin-block-start: auto; padding-inline: 10px; display: grid; gap: 8px; justify-items: start; }
+  main { padding: 24px 28px 48px; min-inline-size: 0; }
+  main > section { max-inline-size: 1120px; margin-inline: auto; }
+  .notice { max-inline-size: 1120px; margin: 0 auto 16px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--warn); font-size: 14px; }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+
+  /* Playground */
+  #view-playground { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 20px; block-size: calc(100dvh - 72px); }
+  .chat { display: flex; flex-direction: column; min-block-size: 0; min-inline-size: 0; }
+  #thread { flex: 1; overflow-y: auto; padding: 20px 4px; display: grid; gap: 22px; align-content: start; min-block-size: 0; }
+  .empty { align-self: center; padding-block: 12vh; display: grid; gap: 16px; justify-items: start; }
+  .empty button { white-space: normal; text-align: start; }
+  .msg { min-inline-size: 0; overflow-wrap: anywhere; }
+  .msg.user { justify-self: end; max-inline-size: 80%; background: var(--tint); border-radius: 12px; padding: 9px 14px; white-space: pre-wrap; }
+  .msg .body { white-space: pre-wrap; max-inline-size: 72ch; }
+  .msg pre { white-space: pre; overflow-x: auto; background: var(--raised); border-radius: 8px; padding: 12px; margin: 8px 0; max-inline-size: 100%; }
+  .msg :not(pre) > code { background: var(--raised); border-radius: 4px; padding: 1px 5px; }
+  .msg details { color: var(--muted); font-size: 13px; margin-block-end: 8px; white-space: pre-wrap; }
+  .msg summary { cursor: pointer; }
+  .route { margin-block-start: 8px; font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 2px 14px; }
+  .route strong { color: var(--text); font-weight: 600; }
+  .composer { display: flex; gap: 8px; align-items: end; border: 1px solid var(--control); border-radius: 12px; background: var(--surface); padding: 8px; }
+  .composer:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .composer textarea { border: 0; outline: 0; background: none; field-sizing: content; max-block-size: 30dvh; resize: none; }
+  .settings { overflow-y: auto; }
+  .modes { display: grid; gap: 4px; margin-block-start: 8px; }
+  .modes label { display: grid; grid-template-columns: 16px 1fr; gap: 2px 10px; align-items: center; padding: 8px 10px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; font-weight: 600; font-size: 14px; }
+  .modes label:hover { background: var(--raised); }
+  .modes label:has(:checked) { background: var(--tint); border-color: var(--accent); }
+  .modes small { grid-column: 2; color: var(--muted); font-weight: 400; font-size: 13px; line-height: 1.35; }
+
+  /* Data views */
+  .stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .stats div { background: var(--surface); padding: 14px 18px; }
+  .stats dt { color: var(--muted); font-size: 13px; }
+  .stats dd { font-size: 26px; font-weight: 650; letter-spacing: -.02em; }
+  .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; }
+  .bars { display: flex; align-items: end; gap: 2px; block-size: 170px; border-block-end: 1px solid var(--line); margin-block-start: 28px; }
+  .bars button { all: unset; flex: 1; block-size: 100%; display: flex; align-items: end; justify-content: center; position: relative; }
+  .bars i { display: block; inline-size: min(100%, 24px); block-size: var(--h); background: var(--accent); border-radius: 4px 4px 0 0; }
+  .bars button:focus-visible { outline: 2px solid var(--accent); }
+  .bars span { display: none; position: absolute; inset-block-end: calc(var(--h) + 6px); inset-inline-start: 50%; translate: -50%; background: var(--text); color: var(--bg); font-size: 12px; padding: 4px 8px; border-radius: 6px; white-space: nowrap; z-index: 1; pointer-events: none; }
+  .bars button:nth-last-child(-n+3) span { inset-inline: auto 0; translate: none; }
+  .bars button:nth-child(-n+3) span { inset-inline: 0 auto; translate: none; }
+  .bars button:is(:hover, :focus-visible) span { display: block; }
+  .axis { display: flex; justify-content: space-between; margin-block-start: 6px; }
+  .scroll { overflow-x: auto; position: relative; }
+  table { inline-size: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: start; font-size: 13px; color: var(--muted); font-weight: 550; }
+  th, td { padding: 9px 12px 9px 0; border-block-end: 1px solid var(--line); vertical-align: middle; }
+  tr:last-child td { border-block-end: 0; }
+  .num { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td .muted { display: block; }
+  td .row { flex-wrap: nowrap; justify-content: end; }
+  td .good, td .warn, td .bad { white-space: nowrap; }
+  .off { color: var(--muted); }
+  .ranking { padding-inline-start: 20px; margin: 8px 0 0; font-size: 13px; }
+  #codeBox, #serverLog { margin: 0; overflow: auto; background: var(--raised); border-radius: 8px; padding: 14px; }
+  #serverLog { max-block-size: 340px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .keyform { display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 12px; align-items: end; }
+
+  dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--text); padding: 22px; inline-size: min(440px, calc(100vw - 32px)); }
+  dialog h1 { font-size: 18px; margin-block-end: 8px; }
+  dialog .row { justify-content: end; margin-block-start: 18px; }
+  dialog::backdrop { background: rgb(0 0 0 / .45); overflow: hidden; overscroll-behavior: contain; }
+  dialog:modal { overscroll-behavior: contain; }
+  #login { max-inline-size: 360px; margin: 18vh auto 0; padding: 24px; display: grid; gap: 14px; }
+  #toast { position: fixed; inset: auto auto 24px 50%; translate: -50%; margin: 0; border: 0; border-radius: 8px; padding: 9px 16px; background: var(--text); color: var(--bg); font-size: 14px; }
+
+  @media (max-width: 860px) {
+    #app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+    .side { position: relative; block-size: auto; border-inline-end: 0; border-block-end: 1px solid var(--line); padding: 10px 12px; gap: 8px; min-inline-size: 0; }
+    .side ul { display: flex; overflow-x: auto; }
+    .side a { white-space: nowrap; }
+    .side footer { position: absolute; inset: 6px 12px auto auto; margin: 0; }
+    #sideStatus { display: none; }
+    .brand { min-block-size: 32px; padding-inline-end: 100px; }
+    main { padding: 16px; }
+    #view-playground { grid-template-columns: minmax(0, 1fr); block-size: auto; }
+    .stats { grid-template-columns: 1fr 1fr; }
+    .stats div:last-child { grid-column: 1 / -1; }
+    #thread { min-block-size: 40dvh; }
+    .empty { padding-block: 24px; }
+    .keyform { grid-template-columns: 1fr 1fr; }
+    .keyform > :first-child, .keyform > button { grid-column: 1 / -1; }
+  }
+</style>
+</head>
+<body>
+<form id="login" class="panel" hidden>
+  <h1>{{APP_NAME}}</h1>
+  <input type="text" autocomplete="username" value="admin" hidden>
+  <label class="field">Admin password or master API key
+    <input id="password" type="password" autocomplete="current-password" required>
+  </label>
+  <p id="loginError" class="bad" role="alert"></p>
+  <button class="primary" type="submit">Sign in</button>
+</form>
+
+<div id="app" hidden>
+  <header class="side">
+    <div class="brand">{{APP_NAME}}</div>
+    <nav aria-label="Console">
+      <ul>
+        <li><a href="#playground">Playground</a></li>
+        <li><a href="#usage">Usage</a></li>
+        <li><a href="#models">Models</a></li>
+        <li><a href="#keys">API keys</a></li>
+        <li><a href="#logs">Logs</a></li>
+        <li><a href="#quickstart">Quickstart</a></li>
+      </ul>
+    </nav>
+    <footer>
+      <span id="sideStatus" class="muted"></span>
+      <button id="logout" type="button">Sign out</button>
+    </footer>
+  </header>
+
+  <main>
+    <div id="notice" class="notice" hidden></div>
+
+    <section id="view-playground" aria-labelledby="h-play">
+      <div class="chat">
+        <div class="row between">
+          <h1 id="h-play" tabindex="-1">Playground</h1>
+          <div class="row">
+            <a class="btn" href="#quickstart" style="text-decoration:none">Get code</a>
+            <button id="clearChat" type="button">New chat</button>
+          </div>
+        </div>
+        <div id="thread" tabindex="0" role="region" aria-label="Conversation"></div>
+        <form id="composer" class="composer">
+          <label class="sr" for="prompt">Message</label>
+          <textarea id="prompt" rows="1" placeholder="Send a message" required></textarea>
+          <button id="send" class="primary" type="submit">Send</button>
+        </form>
+        <p id="chatStatus" class="sr" role="status"></p>
+      </div>
+      <div class="panel stack settings">
+        <fieldset>
+          <legend><h2>Model</h2></legend>
+          <div id="modes" class="modes"></div>
+          <label class="sr" for="modelPick">Specific model</label>
+          <select id="modelPick" hidden></select>
+        </fieldset>
+        <label class="field">System prompt
+          <textarea id="system" rows="3" placeholder="Optional"></textarea>
+        </label>
+        <label class="field">Temperature
+          <input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="Model default">
+        </label>
+        <label class="field">Max output tokens
+          <input id="maxTokens" type="number" min="1" step="1" placeholder="Model default">
+        </label>
+      </div>
+    </section>
+
+    <section id="view-usage" class="stack" aria-labelledby="h-usage" hidden>
+      <h1 id="h-usage" tabindex="-1">Usage</h1>
+      <dl id="stats" class="stats"></dl>
+      <div class="panel">
+        <h2>Requests per day, last 14 days (UTC)</h2>
+        <div id="bars" class="bars"></div>
+        <div id="axis" class="axis muted"></div>
+      </div>
+      <div class="split">
+        <div class="panel"><h2>By model, 14 days</h2><div id="byModel" class="scroll"></div></div>
+        <div class="panel"><h2>By key, 14 days</h2><div id="byKey" class="scroll"></div></div>
+      </div>
+    </section>
+
+    <section id="view-models" class="stack" aria-labelledby="h-models" hidden>
+      <div class="row between">
+        <h1 id="h-models" tabindex="-1">Models</h1>
+        <div class="row">
+          <label class="row muted"><input id="autoUpdate" type="checkbox"> Sync daily</label>
+          <button id="sync" type="button">Sync now</button>
+        </div>
+      </div>
+      <p id="syncInfo" class="muted"></p>
+      <div class="panel">
+        <h2>Auto routing order right now</h2>
+        <p class="muted">The order shifts with speed, errors, rate limits and recent load. Prompts with images, tools or long context skip models that can't take them.</p>
+        <div id="ranking" class="split" style="margin-block-start:14px"></div>
+      </div>
+      <div class="panel">
+        <label class="field" style="max-inline-size:320px;margin-block-end:8px">Filter models
+          <input id="modelFilter" type="search">
+        </label>
+        <div id="modelTable" class="scroll"></div>
+      </div>
+    </section>
+
+    <section id="view-keys" class="stack" aria-labelledby="h-keys" hidden>
+      <h1 id="h-keys" tabindex="-1">API keys</h1>
+      <form id="keyForm" class="panel keyform">
+        <label class="field">Name <input id="keyLabel" type="text" maxlength="80" placeholder="Mobile app" required></label>
+        <label class="field">Requests per minute <input id="keyRpm" type="number" min="1" placeholder="No limit"></label>
+        <label class="field">Requests per day <input id="keyRpd" type="number" min="1" placeholder="No limit"></label>
+        <button class="primary" type="submit">Create key</button>
+      </form>
+      <div class="panel"><div id="keyTable" class="scroll"></div></div>
+    </section>
+
+    <section id="view-logs" class="stack" aria-labelledby="h-logs" hidden>
+      <div class="row between">
+        <h1 id="h-logs" tabindex="-1">Logs</h1>
+        <button id="clearLogs" type="button">Clear logs</button>
+      </div>
+      <div class="panel"><h2>Requests</h2><div id="requestTable" class="scroll"></div></div>
+      <div class="stack" style="gap:8px"><h2 id="h-server">Server</h2><pre id="serverLog" role="region" aria-labelledby="h-server" tabindex="0"><code></code></pre></div>
+    </section>
+
+    <section id="view-quickstart" class="stack" aria-labelledby="h-quick" hidden>
+      <h1 id="h-quick" tabindex="-1">Quickstart</h1>
+      <p>Point any OpenAI-compatible app at this server. Use the model <code>auto</code> to let it choose for you.</p>
+      <div class="panel stack">
+        <div class="row between">
+          <div><h2>Base URL</h2><code id="baseUrl"></code></div>
+          <button id="copyUrl" type="button">Copy URL</button>
+        </div>
+      </div>
+      <div class="panel stack">
+        <div class="row between">
+          <label class="row"><span>Example in</span>
+            <select id="lang" style="inline-size:auto"><option value="curl">curl</option><option value="python">Python (OpenAI SDK)</option><option value="js">JavaScript (OpenAI SDK)</option><option value="groq">Python (Groq SDK)</option></select>
+          </label>
+          <button id="copyCode" type="button">Copy code</button>
+        </div>
+        <pre id="codeBox" role="region" aria-label="Example code" tabindex="0"><code></code></pre>
+      </div>
+      <div class="panel scroll">
+        <h2>Auto models</h2>
+        <div id="autoTable"></div>
+      </div>
+      <p class="muted">Each answer carries <code>x-routed-model</code>, <code>x-route-reason</code> and <code>x-route-attempts</code> headers, so you can see what was used.</p>
+    </section>
+  </main>
+</div>
+
+<dialog id="confirmRevoke" aria-labelledby="revokeTitle">
+  <h1 id="revokeTitle">Revoke this key?</h1>
+  <p>Apps using <strong id="revokeName"></strong> stop working immediately. This can't be undone.</p>
+  <form method="dialog" class="row">
+    <button value="cancel" autofocus>Keep key</button>
+    <button value="revoke" class="bad">Revoke key</button>
+  </form>
+</dialog>
+<div id="toast" popover="manual" role="status"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const VIEWS = ['playground', 'usage', 'models', 'keys', 'logs', 'quickstart'];
+let token = sessionStorage.getItem('oc_admin_token') || '';
+let S = null;
+let messages = [];
+let running = null;
+
+/** Builds an element. Text is always set as text, never parsed as HTML. */
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  el.append(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false));
+  return el;
+}
+const fmt = (n) => Intl.NumberFormat('en', { notation: n >= 10000 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(n || 0);
+const secs = (ms) => (ms ? (ms / 1000).toFixed(2) + ' s' : '–');
+
+let toastTimer;
+function toast(text) {
+  $('toast').textContent = text;
+  $('toast').showPopover();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').hidePopover(), 2500);
+}
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); toast('Copied'); }
+  catch { toast('Copy was blocked by the browser. Select the text and copy it instead.'); }
+}
+
+function table(heads, rows, emptyText) {
+  if (!rows.length) return h('p', { class: 'muted' }, emptyText);
+  return h('table', null,
+    h('thead', null, h('tr', null, heads.map((x) => h('th', { scope: 'col', class: x.num && 'num' }, x.sr ? h('span', { class: 'sr' }, x.sr) : x.num || x)))),
+    h('tbody', null, rows.map((r) => h('tr', null, r.map((c, i) => c instanceof HTMLTableCellElement ? c : h('td', { class: heads[i].num && 'num' }, c))))));
+}
+
+/* ---- Server ---- */
+function showLogin() {
+  token = '';
+  sessionStorage.removeItem('oc_admin_token');
+  $('app').hidden = true;
+  $('login').hidden = false;
+  $('password').focus();
+}
+async function call(path, options = {}) {
+  const res = await fetch('/admin/api/' + path, { ...options, headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token } });
+  if (res.status === 401) { showLogin(); throw new Error('Your session ended. Sign in again.'); }
+  return res;
+}
+async function act(name, body) {
+  try {
+    const res = await call(name, { method: 'POST', body: JSON.stringify(body || {}) });
+    if (!res.ok) throw new Error('The server refused that (HTTP ' + res.status + ').');
+    S = await res.json();
+    render();
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+async function refresh() {
+  const res = await call('state');
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  S = await res.json();
+  $('login').hidden = true;
+  $('app').hidden = false;
+  render();
+}
+
+/* ---- Rendering ---- */
+function render() {
+  const focusId = document.activeElement?.id;
+  $('sideStatus').textContent = S.models.filter((m) => m.enabled && m.chat).length + ' models from ' + S.providers.map((p) => p.name).join(', ');
+  $('logout').hidden = S.adminOpen;
+  const warnings = [];
+  if (S.adminOpen) warnings.push('Anyone who can reach this server can open this console. Set ADMIN_PASSWORD to lock it.');
+  if (S.apiOpen) warnings.push('The API accepts requests without a key. Create an API key to lock it.');
+  $('notice').hidden = !warnings.length;
+  $('notice').textContent = warnings.join(' ');
+  renderPicker(); renderUsage(); renderModels(); renderKeys(); renderLogs(); renderCode();
+  if (focusId && document.activeElement?.id !== focusId) $(focusId)?.focus();
+}
+
+function renderPicker() {
+  const saved = localStorage.getItem('oc_model') || 'auto';
+  if (!$('modes').childElementCount) {
+    const labels = { auto: 'Auto', 'auto-fast': 'Auto: fast', 'auto-code': 'Auto: code', 'auto-smart': 'Auto: smart' };
+    const option = (value, title, text) => h('label', null,
+      h('input', { type: 'radio', name: 'mode', value, onchange: pickChanged }), title, h('small', null, text));
+    $('modes').append(...S.autoModels.map((a) => option(a.id, labels[a.id] || a.id, a.description)),
+      option('manual', 'Specific model', 'Always use one model, with no fallback'));
+    const isAuto = S.autoModels.some((a) => a.id === saved);
+    $('modes').querySelector('[value="' + (isAuto ? saved : 'manual') + '"]').checked = true;
+  }
+  const keep = $('modelPick').value || saved;
+  const groups = Map.groupBy(S.models.filter((m) => m.enabled && m.chat), (m) => m.provider);
+  $('modelPick').replaceChildren(...[...groups].map(([p, list]) => h('optgroup', { label: p }, list.map((m) => h('option', { value: m.id }, m.name || m.id)))));
+  if ([...$('modelPick').options].some((o) => o.value === keep)) $('modelPick').value = keep;
+  $('modelPick').hidden = mode() !== 'manual';
+}
+const mode = () => $('modes').querySelector(':checked')?.value || 'auto';
+const chosenModel = () => (mode() === 'manual' ? $('modelPick').value : mode());
+function pickChanged() {
+  $('modelPick').hidden = mode() !== 'manual';
+  localStorage.setItem('oc_model', chosenModel());
+  renderCode();
+}
+
+function lastDays(n) {
+  return Array.from({ length: n }, (_, i) => new Date(Date.now() - (n - 1 - i) * 864e5).toISOString().slice(0, 10));
+}
+function renderUsage() {
+  const days = lastDays(14).map((d) => ({ d, u: S.usage[d] || { requests: 0, errors: 0, tokensIn: 0, tokensOut: 0, models: {}, keys: {} } }));
+  const t = days.at(-1).u;
+  const done = S.requests.filter((r) => r.status === 200);
+  const speeds = done.map((r) => r.tokensPerSec).filter(Boolean);
+  const rescued = done.filter((r) => r.attempts.length > 1).length;
+  const stat = (k, v) => h('div', null, h('dt', null, k), h('dd', null, v));
+  $('stats').replaceChildren(
+    stat('Requests today', fmt(t.requests)),
+    stat('Tokens today', fmt(t.tokensIn + t.tokensOut)),
+    stat('Failed today', t.requests ? Math.round((t.errors / t.requests) * 100) + '%' : '–'),
+    stat('Average speed', speeds.length ? Math.round(speeds.reduce((a, b) => a + b, 0) / speeds.length) + ' tok/s' : '–'),
+    stat('Rescued by fallback', fmt(rescued)));
+  const max = Math.max(1, ...days.map((x) => x.u.requests));
+  const nice = (d) => new Date(d + 'T00:00Z').toLocaleDateString('en', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  $('bars').replaceChildren(...days.map(({ d, u }) => {
+    const text = nice(d) + ': ' + fmt(u.requests) + (u.errors ? ', ' + fmt(u.errors) + ' failed' : '');
+    const b = h('button', { type: 'button', id: 'bar-' + d, 'aria-label': text }, h('i'), h('span', null, text));
+    b.style.setProperty('--h', (u.requests / max) * 100 + '%');
+    return b;
+  }));
+  $('axis').replaceChildren(h('span', null, nice(days[0].d)), h('span', null, 'Peak ' + fmt(Math.max(...days.map((x) => x.u.requests)))), h('span', null, 'Today'));
+  const sum = (field) => {
+    const out = {};
+    for (const { u } of days) for (const [k, v] of Object.entries(u[field] || {})) out[k] = (out[k] || 0) + v;
+    return Object.entries(out).sort((a, b) => b[1] - a[1]);
+  };
+  const names = { env: 'Master key', open: 'No key (open)', playground: 'Playground', ...Object.fromEntries(S.apiKeys.map((k) => [k.id, k.label])) };
+  $('byModel').replaceChildren(table(['Model', { num: 'Requests' }], sum('models').map(([k, v]) => [k, fmt(v)]), 'No requests yet.'));
+  $('byKey').replaceChildren(table(['Key', { num: 'Requests' }], sum('keys').map(([k, v]) => [names[k] || 'Revoked key', fmt(v)]), 'No requests yet.'));
+}
+
+function modelStatus(m) {
+  if (!m.enabled) return h('span', { class: 'muted' }, 'Off');
+  if (!m.chat) return h('span', { class: 'muted' }, 'Not a chat model');
+  if (m.cooldownSeconds) return h('span', { class: 'warn' }, (m.cooldownStatus === 429 ? 'Rate limited, ' : 'Resting, ') + (m.cooldownSeconds > 90 ? Math.ceil(m.cooldownSeconds / 60) + ' min' : m.cooldownSeconds + ' s'));
+  return h('span', { class: 'good' }, 'Ready');
+}
+function renderModels() {
+  $('autoUpdate').checked = S.autoUpdate;
+  $('syncInfo').textContent = (S.lastSyncedAt ? 'Last synced ' + new Date(S.lastSyncedAt).toLocaleString() + '.' : 'Not synced yet.') + (S.lastSyncError ? ' Problem: ' + S.lastSyncError : '');
+  $('ranking').replaceChildren(...S.autoModels.map((a) => h('div', null, h('h3', { class: 'mono' }, a.id),
+    a.ranking.length ? h('ol', { class: 'ranking' }, a.ranking.map((id) => h('li', null, id))) : h('p', { class: 'muted' }, 'No model is available.'))));
+  const q = $('modelFilter').value.toLowerCase();
+  const list = S.models.filter((m) => (m.id + ' ' + (m.name || '') + ' ' + m.provider).toLowerCase().includes(q));
+  $('modelTable').replaceChildren(table(['Model', 'Can use', { num: 'Context' }, { num: 'First token' }, 'Status', { sr: 'Actions' }],
+    list.map((m) => [
+      h('td', { class: !m.enabled && 'off' }, m.name || m.id, m.name && m.name !== m.id && h('span', { class: 'muted mono' }, m.id)),
+      [m.tools && 'tools', m.vision && 'images', m.reasoning && 'reasoning'].filter(Boolean).join(', ') || '–',
+      m.context ? fmt(m.context) : '–', secs(m.ttftMs), modelStatus(m),
+      h('div', { class: 'row' },
+        h('button', { type: 'button', id: 'toggle-' + m.id, 'aria-label': (m.enabled ? 'Turn off ' : 'Turn on ') + m.id, onclick: () => act('toggle-model', { id: m.id }) }, m.enabled ? 'Turn off' : 'Turn on'),
+        h('button', { type: 'button', class: 'quiet', id: 'copy-' + m.id, 'aria-label': 'Copy ID ' + m.id, onclick: () => copy(m.id) }, 'Copy ID')),
+    ]), S.models.length ? 'No model matches that filter.' : 'No models yet. Select Sync now to load them.'));
+}
+
+function renderKeys() {
+  $('keyTable').replaceChildren(table(['Name', 'Key', 'Limits', { num: 'Today' }, 'Status', { sr: 'Actions' }],
+    S.apiKeys.map((k) => [
+      h('td', { class: !k.active && 'off' }, k.label, h('span', { class: 'muted' }, 'Created ' + new Date(k.createdAt).toLocaleDateString())),
+      h('code', null, k.key.slice(0, 15) + '…' + k.key.slice(-4)),
+      [k.rpm && fmt(k.rpm) + ' per minute', k.rpd && fmt(k.rpd) + ' per day'].filter(Boolean).join(', ') || 'None',
+      fmt(k.usedToday), k.active ? h('span', { class: 'good' }, 'Active') : h('span', { class: 'muted' }, 'Off'),
+      h('div', { class: 'row' },
+        h('button', { type: 'button', id: 'kc-' + k.id, 'aria-label': 'Copy key ' + k.label, onclick: () => copy(k.key) }, 'Copy'),
+        h('button', { type: 'button', id: 'kt-' + k.id, 'aria-label': (k.active ? 'Turn off ' : 'Turn on ') + k.label, onclick: () => act('keys/toggle', { id: k.id }) }, k.active ? 'Turn off' : 'Turn on'),
+        h('button', { type: 'button', id: 'kr-' + k.id, class: 'quiet bad', 'aria-label': 'Revoke ' + k.label, onclick: () => askRevoke(k) }, 'Revoke')),
+    ]), S.hasEnvApiKey ? 'No keys yet. The master key from your API_KEY setting works in the meantime.' : 'No keys yet. Create one above for each app or person.'));
+}
+let revoking = null;
+function askRevoke(k) {
+  revoking = k.id;
+  $('revokeName').textContent = k.label;
+  $('confirmRevoke').returnValue = '';
+  $('confirmRevoke').showModal();
+}
+$('confirmRevoke').addEventListener('close', () => {
+  if ($('confirmRevoke').returnValue === 'revoke') act('keys/delete', { id: revoking });
+});
+
+function renderLogs() {
+  $('requestTable').replaceChildren(table(['Time', 'Asked for', 'Answered by', 'Status', { num: 'First token' }, { num: 'Total' }, { num: 'Tokens' }, { num: 'Speed' }],
+    S.requests.map((r) => [
+      h('td', null, new Date(r.time).toLocaleTimeString(), h('span', { class: 'muted' }, r.key)),
+      r.requested,
+      h('td', null, r.model || '–', h('span', { class: 'muted' }, r.attempts.length > 1 ? 'after ' + r.attempts.slice(0, -1).join(', ') : r.why)),
+      h('span', { class: r.status === 200 ? 'good' : r.status === 499 ? 'muted' : 'bad' }, r.status === 200 ? 'OK' : r.status === 499 ? 'Stopped' : 'Error ' + r.status),
+      secs(r.ttftMs), secs(r.totalMs), fmt(r.tokensIn + r.tokensOut), r.tokensPerSec ? r.tokensPerSec + ' tok/s' : '–',
+    ]), 'No requests since the server started.'));
+  $('serverLog').firstChild.textContent = S.logs.toReversed().join('\n');
+}
+
+function renderCode() {
+  const base = location.origin + '/v1';
+  const model = JSON.stringify(chosenModel() || 'auto');
+  $('baseUrl').textContent = base;
+  $('codeBox').firstChild.textContent = {
+    curl: `curl ${base}/chat/completions \\\n  -H "Authorization: Bearer YOUR_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":${model},"messages":[{"role":"user","content":"Hello!"}]}'`,
+    python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${base}", api_key="YOUR_API_KEY")\n\nreply = client.chat.completions.create(\n    model=${model},\n    messages=[{"role": "user", "content": "Hello!"}],\n)\nprint(reply.choices[0].message.content)`,
+    js: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${base}", apiKey: process.env.API_KEY });\n\nconst reply = await client.chat.completions.create({\n  model: ${model},\n  messages: [{ role: "user", content: "Hello!" }],\n});\nconsole.log(reply.choices[0].message.content);`,
+    groq: `from groq import Groq\n\nclient = Groq(base_url="${location.origin}", api_key="YOUR_API_KEY")\n\nreply = client.chat.completions.create(\n    model=${model},\n    messages=[{"role": "user", "content": "Hello!"}],\n)\nprint(reply.choices[0].message.content)`,
+  }[$('lang').value];
+  $('autoTable').replaceChildren(table(['Model', 'What it does'], S.autoModels.map((a) => [h('code', null, a.id), a.description]), ''));
+}
+
+/* ---- Playground ---- */
+/** Small Markdown subset: code fences, inline code and bold. */
+function markdown(text) {
+  return text.split(/(```[\s\S]*?(?:```|$))/).map((part) => {
+    if (part.startsWith('```')) return h('pre', { tabindex: 0 }, h('code', null, part.replace(/^```[^\n]*\n?/, '').replace(/\n?```$/, '')));
+    return part.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map((s) =>
+      /^`.+`$/.test(s) ? h('code', null, s.slice(1, -1)) : /^\*\*.+\*\*$/.test(s) ? h('strong', null, s.slice(2, -2)) : s);
+  }).flat();
+}
+function emptyThread() {
+  const ideas = ['Explain how DNS works in three sentences', 'Write a Python function that validates an email address', 'Compare SQLite and Postgres for a small web app'];
+  $('thread').replaceChildren(h('div', { class: 'empty' }, h('p', null, 'Try one of these to see where Auto sends it.'),
+    ideas.map((t) => h('button', { type: 'button', onclick: () => { $('prompt').value = t; $('composer').requestSubmit(); } }, t))));
+}
+
+async function send(text) {
+  if (!messages.length) $('thread').replaceChildren();
+  messages.push({ role: 'user', content: text });
+  const think = h('div');
+  const details = h('details', { hidden: true }, h('summary', null, 'Reasoning'), think);
+  const body = h('div', { class: 'body' }, h('span', { class: 'muted' }, 'Waiting for a model…'));
+  const route = h('div', { class: 'route' });
+  $('thread').append(h('div', { class: 'msg user' }, text), h('div', { class: 'msg' }, details, body, route));
+  $('thread').scrollTop = $('thread').scrollHeight;
+  $('chatStatus').textContent = 'Waiting for an answer';
+
+  running = new AbortController();
+  $('send').textContent = 'Stop';
+  let answer = '', reasoning = '', usage = null, failure = '', first = 0;
+  const started = performance.now();
+  try {
+    const system = $('system').value.trim();
+    const payload = { model: chosenModel(), stream: true, stream_options: { include_usage: true },
+      messages: [...(system ? [{ role: 'system', content: system }] : []), ...messages] };
+    if ($('temperature').value) payload.temperature = Number($('temperature').value);
+    if ($('maxTokens').value) payload.max_tokens = Number($('maxTokens').value);
+    const res = await call('chat', { method: 'POST', body: JSON.stringify(payload), signal: running.signal });
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.error?.message || 'HTTP ' + res.status);
+    const tries = Number(res.headers.get('x-route-attempts'));
+    route.append(h('strong', null, res.headers.get('x-routed-model')), h('span', null, res.headers.get('x-route-reason')));
+    if (tries > 1) route.append(h('span', { class: 'warn' }, 'fell back ' + (tries - 1) + (tries === 2 ? ' time' : ' times')));
+
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      const stick = $('thread').scrollHeight - $('thread').scrollTop - $('thread').clientHeight < 60;
+      for (const line of lines) {
+        if (!line.startsWith('data:') || line.includes('[DONE]')) continue;
+        let c;
+        try { c = JSON.parse(line.slice(5)); } catch { continue; }
+        if (c.error) failure = c.error.message || 'The model stopped with an error.';
+        if (c.usage) usage = c.usage;
+        const d = c.choices?.[0]?.delta || {};
+        const r = d.reasoning_content ?? d.reasoning ?? '';
+        if (d.content || r) first ||= performance.now();
+        answer += d.content || '';
+        reasoning += r;
+      }
+      if (reasoning) { details.hidden = false; think.textContent = reasoning; }
+      if (answer) body.replaceChildren(...markdown(answer));
+      if (stick) $('thread').scrollTop = $('thread').scrollHeight;
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') failure = e.message;
+    else if (!answer) body.replaceChildren(h('span', { class: 'muted' }, 'Stopped.'));
+  }
+  if (first) {
+    route.append(h('span', null, 'first token ' + secs(first - started)));
+    const gen = (performance.now() - first) / 1000;
+    if (usage?.completion_tokens && gen > 0.05) route.append(h('span', null, Math.round(usage.completion_tokens / gen) + ' tok/s'));
+  }
+  if (failure) { if (!answer) body.replaceChildren(); body.append(h('p', { class: 'bad' }, failure)); }
+  else if (!answer && !running.signal.aborted) body.replaceChildren(h('span', { class: 'muted' }, 'The model returned no text.'));
+  if (answer) messages.push({ role: 'assistant', content: answer });
+  else { messages.pop(); if (failure) $('prompt').value ||= text; }
+  $('chatStatus').textContent = failure ? 'Failed: ' + failure : 'Answer complete';
+  running = null;
+  $('send').textContent = 'Send';
+  refresh().catch(() => {});
+}
+
+/* ---- Wiring ---- */
+function showView(moveFocus) {
+  const name = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'playground';
+  for (const v of VIEWS) $('view-' + v).hidden = v !== name;
+  for (const a of document.querySelectorAll('nav a')) {
+    if (a.hash === '#' + name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+  if (moveFocus) { scrollTo(0, 0); $('view-' + name).querySelector('h1').focus(); }
+}
+addEventListener('hashchange', () => { showView(true); if (S) refresh().catch(() => {}); });
+
+$('composer').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (running) return running.abort();
+  const text = $('prompt').value.trim();
+  if (!text) return;
+  $('prompt').value = '';
+  send(text);
+});
+$('prompt').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!running) $('composer').requestSubmit(); }
+});
+// While answering, the button stops the run, so an empty message box must not block it.
+$('send').addEventListener('click', (e) => { if (running) { e.preventDefault(); running.abort(); } });
+$('clearChat').addEventListener('click', () => { running?.abort(); messages = []; emptyThread(); $('prompt').focus(); });
+$('modelPick').addEventListener('change', pickChanged);
+$('modelFilter').addEventListener('input', renderModels);
+$('lang').addEventListener('change', renderCode);
+$('copyUrl').addEventListener('click', () => copy($('baseUrl').textContent));
+$('copyCode').addEventListener('click', () => copy($('codeBox').textContent));
+$('autoUpdate').addEventListener('change', () => act('toggle-auto'));
+$('clearLogs').addEventListener('click', () => act('logs/clear'));
+$('sync').addEventListener('click', async () => {
+  $('sync').disabled = true;
+  if (await act('sync')) toast(S.lastSyncError ? 'Synced with problems' : 'Models synced');
+  $('sync').disabled = false;
+});
+$('keyForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (await act('keys/create', { label: $('keyLabel').value, rpm: $('keyRpm').value, rpd: $('keyRpd').value })) {
+    e.target.reset();
+    toast('Key created. Select Copy to use it.');
+  }
+});
+$('login').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('loginError').textContent = '';
+  try {
+    const res = await fetch('/admin/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('password').value }) });
+    if (!res.ok) { $('loginError').textContent = 'That password is not right.'; return; }
+    token = (await res.json()).token;
+    sessionStorage.setItem('oc_admin_token', token);
+    $('password').value = '';
+    await refresh();
+  } catch { $('loginError').textContent = "Can't reach the server. Try again."; }
+});
+$('logout').addEventListener('click', showLogin);
+setInterval(() => {
+  const live = ['#usage', '#logs', '#models'].includes(location.hash);
+  if (S && live && !$('app').hidden && !document.hidden) refresh().catch(() => {});
+}, 10000);
+
+showView(false);
+emptyThread();
+refresh().catch((e) => { if ($('login').hidden) toast("Can't load the console: " + e.message); });
+</script>
+</body>
+</html>

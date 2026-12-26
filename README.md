@@ -1,48 +1,87 @@
 # opencode-api-cloud
 
-Deployable OpenAI-compatible proxy + Admin Panel for OpenCode free models (`iceman-free`, `big-pickle`, `subq-savant-1.4-free`, `deepseek-v4.1-flash-free`, `flint-v1.1-free`, etc.).
+Your own Groq-style AI API: one OpenAI-compatible endpoint, automatic model routing with fallback, API keys with limits, usage, logs and a playground.
 
-## How It Works on Render
-1. Push `opencode-api-cloud/` to a GitHub repository.
-2. On **Render**, create a **New Web Service** (Docker) or **New Blueprint** (`render.yaml`).
-3. Render builds the `Dockerfile` (`oven/bun:1-alpine`), sets `PORT`, and gives you a public URL like `https://abcdxyz.onrender.com`.
-4. Open `https://abcdxyz.onrender.com` in your browser to access the **Admin Panel**:
-   - Create/disable/revoke **multiple API keys** for different people or apps (`API Keys` tab).
-   - Toggle **Auto-Update** (`ON`/`OFF`) for daily model syncing, or click **Sync Models Now** manually.
-   - Enable or disable individual models (`Models` tab) and test prompts (`Playground` tab).
-5. In your live deployed projects (or OpenAI SDK / LangChain / Cursor / Cline), set:
-   - **Base URL**: `https://abcdxyz.onrender.com/v1`
-   - **API Key**: Any active key you created in the Admin Panel (or your `API_KEY` env var)
+## Run it
 
-> **Note:** Render's free tier spins down after 15 minutes of inactivity (~30s cold start on the next request), and ephemeral disk resets `data/state.json` on redeploy unless you attach a disk or set `API_KEY` / `ADMIN_PASSWORD` in Render's Environment Variables. Cloudflare Workers is not supported because it cannot run Docker/Bun binaries.
+```bash
+bun install
+cp .env.example .env   # set API_KEY and ADMIN_PASSWORD
+bun start              # console at http://localhost:3000
+bun test               # router tests
+```
+
+## Auto routing
+
+Use one of these as the `model`:
+
+| Model | Behaviour |
+|---|---|
+| `auto` | Reads the prompt and picks fast, coding, reasoning or general models |
+| `auto-fast` | Prefers quick, lightweight models |
+| `auto-code` | Prefers coding and agentic models |
+| `auto-smart` | Prefers strong reasoning models |
+
+For each request the router:
+
+1. Drops models that can't take it (images, tools, context length).
+2. Ranks the rest by fit for the prompt, recency, measured speed and error rate.
+3. Lowers models used heavily in the last minute, so no single quota drains first. A conversation tends to stay on the model that started it.
+4. On a rate limit, error, empty answer or timeout, tries the next model (4 attempts at most). The failed model rests for the time the provider asked for in `Retry-After`, or an increasing backoff.
+
+Fallback works until the first token is sent. If a model breaks later in a stream, the client gets an error event. Naming a specific model never falls back.
+
+Responses carry `x-routed-model`, `x-route-reason` and `x-route-attempts` headers.
+
+## Providers
+
+Set a provider's key and its chat models join the pool as `<provider>/<model>`. More providers means more separate quotas for `auto` to use.
+
+| Variable | Provider |
+|---|---|
+| `GROQ_API_KEY` | Groq |
+| `CEREBRAS_API_KEY` | Cerebras |
+| `OPENROUTER_API_KEY` | OpenRouter (only `:free` models) |
+| `GEMINI_API_KEY` | Google Gemini |
+| `CUSTOM_BASE_URL`, `CUSTOM_API_KEY` | Any OpenAI-compatible server, e.g. Ollama at `http://localhost:11434/v1` |
+| `OPENCODE_ENABLED=false` | Turns off the built-in OpenCode source |
+
+`auto` can pick any enabled model. If a provider account has billing on, turn off its paid models in the console.
+
+> **OpenCode source:** it reaches OpenCode's free models by identifying as the OpenCode CLI. That may breach their terms and could stop working at any time. Before giving other people access, set `OPENCODE_ENABLED=false` and use your own provider keys.
+
+## Other settings
+
+`APP_NAME` (console title), `FIRST_EVENT_TIMEOUT_MS` (default 60000), `MODELS_SYNC_INTERVAL_MS`, `DATA_DIR`, `PORT`, `HOST`.
+
+`ADMIN_PASSWORD` defaults to `API_KEY`. Set it separately, or anyone holding the master key can open the console.
+
+## Deploy on Render
+
+Push to GitHub and create a **New Blueprint** (`render.yaml`). The free tier sleeps after 15 minutes idle, and its disk resets on redeploy, which erases keys created in the console and usage history. Attach a disk at `/app/data` to keep them. The `API_KEY` variable always survives.
 
 ---
 
-## Endpoints Reference
+## Endpoints
 
-| Method & Path | Auth Required | Description |
+| Method & path | Auth | Description |
 |---|---|---|
-| `GET /health` | No | Health check for Render (`{"status":"ok","service":"opencode-api-cloud"}`). |
-| `GET /` or `GET /admin` | UI Login | Web Admin Panel (protected by `ADMIN_PASSWORD` or `API_KEY` env var if set). |
-| `GET /v1/models` | API Key (if any active) | Returns OpenAI-formatted list of enabled OpenCode free models. |
-| `POST /v1/chat/completions` | API Key (if any active) | OpenAI-compatible chat completions. Supports both `stream: true` (SSE) and `stream: false` (JSON). |
-| `GET /admin/api/state` | Admin | Returns uptime, request count, sync status, API keys, models, and logs. |
-| `POST /admin/api/sync` | Admin | Manually fetches latest free models from OpenCode. |
-| `POST /admin/api/toggle-auto` | Admin | Toggles daily auto-sync `ON` / `OFF`. |
-| `POST /admin/api/toggle-model` | Admin | Enables or disables a model by `{"id": "..."}`. |
-| `POST /admin/api/keys/create` | Admin | Creates a new named API key (`{"label": "Alice"}`). |
-| `POST /admin/api/keys/toggle` | Admin | Enables or disables an API key (`{"id": "..."}`). |
-| `POST /admin/api/keys/delete` | Admin | Permanently revokes an API key (`{"id": "..."}`). |
+| `GET /` | Admin login | Console |
+| `GET /health` | None | Health check |
+| `GET /v1/models`, `GET /v1/models/:id` | API key | Enabled models, including the `auto` ones |
+| `POST /v1/chat/completions` | API key | Chat, streaming or not |
+| `/openai/v1/*` | API key | Same routes, for the Groq SDK (`base_url` = this server's origin) |
+| `GET /admin/api/state` | Admin | Everything the console shows |
+| `POST /admin/api/{sync,toggle-auto,toggle-model,chat,logs/clear}` | Admin | Console actions |
+| `POST /admin/api/keys/{create,toggle,delete}` | Admin | Key management. Create takes `{"label","rpm","rpd"}` |
 
-### Auth Headers for `/v1/*`
-Pass any active key using either:
-- `Authorization: Bearer sk-opencode-...`
-- `X-API-Key: sk-opencode-...`
+Send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`. The API is open only while no key has ever been created and `API_KEY` is unset.
 
-### Example Request
 ```bash
-curl -X POST https://abcdxyz.onrender.com/v1/chat/completions \
-  -H "Authorization: Bearer sk-opencode-YOUR_KEY" \
+curl https://your-app.onrender.com/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"iceman-free","messages":[{"role":"user","content":"Hello!"}]}'
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello!"}]}'
 ```
+
+Not included: embeddings, audio, image generation, the Responses API, user sign-up and billing.
