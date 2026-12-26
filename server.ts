@@ -13,6 +13,7 @@ import {
   rank,
   type StoredModel,
 } from "./router";
+import { fileStore, postgresStore, type Store } from "./store";
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -25,7 +26,7 @@ const MODELS_URL =
 const CHAT_URL =
   process.env.CHAT_URL || "https://opencode.ai/zen/v1/chat/completions";
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
-const STATE_FILE = path.join(DATA_DIR, "state.json");
+const DATABASE_URL = (process.env.DATABASE_URL || "").trim();
 const DEFAULT_SYNC_INTERVAL_MS = Number(
   process.env.MODELS_SYNC_INTERVAL_MS || 24 * 60 * 60 * 1000,
 );
@@ -193,14 +194,27 @@ function addLog(msg: string): void {
   console.log(line);
 }
 
-function loadState(): PersistedState {
-  let parsed: Partial<PersistedState> = {};
-  try {
-    if (fs.existsSync(STATE_FILE))
-      parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-  } catch (err) {
-    addLog(`Failed to load state.json: ${errText(err)}`);
+const files = fileStore(DATA_DIR);
+
+async function openStore(): Promise<Store> {
+  if (!DATABASE_URL) return files;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await postgresStore(DATABASE_URL);
+    } catch (err) {
+      addLog(`Database connection failed (try ${attempt}): ${errText(err)}`);
+      // Stop rather than start empty: an empty start would later overwrite the saved keys.
+      if (attempt === 5) throw err;
+      await Bun.sleep(2000);
+    }
   }
+}
+
+async function loadState(): Promise<PersistedState> {
+  // First start with a database: carry over whatever the local file has.
+  const config = (await store.load("state")) ?? (await files.load("state"));
+  const usage = await store.load("usage");
+  const parsed: Partial<PersistedState> = JSON.parse(config ?? "{}");
   const list = <T>(v: T[] | undefined) => (Array.isArray(v) ? v : []);
   return {
     autoUpdate: parsed.autoUpdate ?? true,
@@ -209,30 +223,32 @@ function loadState(): PersistedState {
     lastSyncError: parsed.lastSyncError ?? null,
     cachedModels: list(parsed.cachedModels),
     apiKeys: list(parsed.apiKeys),
-    usage: parsed.usage ?? {},
+    usage: usage ? JSON.parse(usage) : (parsed.usage ?? {}),
   };
 }
 
-function saveState(): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    // Write then rename, so a crash mid-write can't destroy the API keys.
-    fs.writeFileSync(`${STATE_FILE}.tmp`, JSON.stringify(state, null, 2), "utf8");
-    fs.renameSync(`${STATE_FILE}.tmp`, STATE_FILE);
-  } catch (err) {
-    addLog(`Failed to save state.json: ${errText(err)}`);
-  }
+// Keys and usage are saved apart: on a redeploy the old instance is still counting requests,
+// and its usage saves must not put back an outdated list of keys.
+let writes: Promise<unknown> = Promise.resolve();
+function save(id: "state" | "usage"): Promise<void> {
+  const next = writes.then(() => {
+    const { usage, ...config } = state;
+    return store.save(id, JSON.stringify(id === "usage" ? usage : config));
+  });
+  writes = next.catch((err) => addLog(`Failed to save ${id}: ${errText(err)}`));
+  return next;
 }
 
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
-function saveSoon(): void {
-  saveTimer ??= setTimeout(() => {
-    saveTimer = null;
-    saveState();
-  }, 3000);
+let usageTimer: ReturnType<typeof setTimeout> | null = null;
+function saveUsageSoon(): void {
+  usageTimer ??= setTimeout(() => {
+    usageTimer = null;
+    save("usage").catch(() => undefined); // logged in save(); the next request tries again
+  }, 5000);
 }
 
-const state = loadState();
+const store = await openStore();
+const state = await loadState();
 
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -468,7 +484,7 @@ async function syncModels(reason: string): Promise<void> {
   state.lastSyncError = errors.join("; ") || null;
   if (errors.length < PROVIDERS.length)
     state.lastSyncedAt = new Date().toISOString();
-  saveState();
+  await save("state").catch(() => undefined);
   addLog(
     `Model sync (${reason}): ${state.cachedModels.length} models${errors.length ? `, failed: ${state.lastSyncError}` : ""}`,
   );
@@ -914,7 +930,7 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
       tokensPerSec: genSec > 0.05 ? Math.round(tokensOut / genSec) : 0,
     });
     requests.length = Math.min(requests.length, 200);
-    saveSoon();
+    saveUsageSoon();
   };
 
   const models = await enabledModels();
@@ -1057,6 +1073,8 @@ function getAdminStatePayload() {
     lastSyncError: state.lastSyncError,
     hasEnvApiKey: Boolean(ENV_API_KEY),
     adminOpen: !ADMIN_PASSWORD,
+    // Render sets RENDER; its free tier wipes local files on every sleep and redeploy.
+    storageAtRisk: store.kind === "file" && Boolean(process.env.RENDER),
     apiOpen: !ENV_API_KEY && state.apiKeys.length === 0,
     providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name })),
     apiKeys: state.apiKeys.map((k) => ({ ...k, usedToday: today().keys[k.id] ?? 0 })),
@@ -1153,8 +1171,10 @@ if (state.cachedModels.length === 0 || state.autoUpdate) void syncOnce("startup"
 
 for (const sig of ["SIGINT", "SIGTERM"] as const)
   process.on(sig, () => {
-    saveState(); // usage is saved on a delay; don't lose the last few seconds
-    process.exit(0);
+    // Usage is saved on a delay; don't lose the last few seconds.
+    void (usageTimer ? save("usage").catch(() => undefined) : writes).then(() =>
+      process.exit(0),
+    );
   });
 
 const server = Bun.serve({
@@ -1204,7 +1224,15 @@ const server = Bun.serve({
       if (req.method === "POST" && Object.hasOwn(adminActions, name)) {
         const body = (await req.json().catch(() => null)) ?? {};
         await adminActions[name](body as Record<string, any>);
-        saveState();
+        try {
+          await save("state");
+        } catch {
+          return errorResponse(
+            503,
+            "Changed for now, but it could not be saved, so a restart will undo it. Check the database and try again.",
+            "storage_error",
+          );
+        }
         return jsonResponse(200, getAdminStatePayload());
       }
       return errorResponse(404, "Unknown admin endpoint", "not_found_error");
@@ -1222,6 +1250,7 @@ const server = Bun.serve({
 });
 
 addLog(`[opencode-api-cloud] listening on http://${HOST}:${server.port}`);
+addLog(`  storage: ${store.kind === "postgres" ? "Postgres" : `files in ${DATA_DIR}`}`);
 addLog(`  providers: ${PROVIDERS.map((p) => p.name).join(", ") || "none configured"}`);
 addLog(
   `  auth: ${ENV_API_KEY || state.apiKeys.length ? "enabled" : "open (create an API key or set API_KEY)"}`,

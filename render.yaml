@@ -9,6 +9,9 @@ services:
         generateValue: true
       - key: ADMIN_PASSWORD
         generateValue: true
+      # Neon Postgres connection string. Without it, keys are erased on every sleep.
+      - key: DATABASE_URL
+        sync: false
       # Optional: add any of these to widen the auto-routing pool.
       - key: GROQ_API_KEY
         sync: false

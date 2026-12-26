@@ -347,7 +347,7 @@ function toast(text) {
   $('toast').textContent = text;
   $('toast').showPopover();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('toast').hidePopover(), 2500);
+  toastTimer = setTimeout(() => $('toast').hidePopover(), Math.max(2500, text.length * 60));
 }
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); toast('Copied'); }
@@ -377,7 +377,7 @@ async function call(path, options = {}) {
 async function act(name, body) {
   try {
     const res = await call(name, { method: 'POST', body: JSON.stringify(body || {}) });
-    if (!res.ok) throw new Error('The server refused that (HTTP ' + res.status + ').');
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.error?.message || 'The server refused that (HTTP ' + res.status + ').');
     S = await res.json();
     render();
     return true;
@@ -399,6 +399,7 @@ function render() {
   $('logout').hidden = S.adminOpen;
   const warnings = [];
   if (S.adminOpen) warnings.push('Anyone who can reach this server can open this console. Set ADMIN_PASSWORD to lock it.');
+  if (S.storageAtRisk) warnings.push('Keys created here are erased whenever this server sleeps or redeploys. Set DATABASE_URL to a free Neon Postgres database to keep them (steps are in the README).');
   if (S.apiOpen) warnings.push('The API accepts requests without a key. Create an API key to lock it.');
   $('notice').hidden = !warnings.length;
   $('notice').textContent = warnings.join(' ');

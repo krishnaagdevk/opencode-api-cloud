@@ -52,13 +52,23 @@ Set a provider's key and its chat models join the pool as `<provider>/<model>`. 
 
 ## Other settings
 
-`APP_NAME` (console title), `FIRST_EVENT_TIMEOUT_MS` (default 60000), `MODELS_SYNC_INTERVAL_MS`, `DATA_DIR`, `PORT`, `HOST`.
+`DATABASE_URL` (see below), `APP_NAME` (console title), `FIRST_EVENT_TIMEOUT_MS` (default 60000), `MODELS_SYNC_INTERVAL_MS`, `DATA_DIR`, `PORT`, `HOST`.
 
 `ADMIN_PASSWORD` defaults to `API_KEY`. Set it separately, or anyone holding the master key can open the console.
 
-## Deploy on Render
+## Deploy on Render (free) and keep your keys
 
-Push to GitHub and create a **New Blueprint** (`render.yaml`). The free tier sleeps after 15 minutes idle, and its disk resets on redeploy, which erases keys created in the console and usage history. Attach a disk at `/app/data` to keep them. The `API_KEY` variable always survives.
+Render's free tier erases local files whenever the service sleeps, restarts or redeploys, and it can't attach a disk. Keep the state in a free Neon Postgres database instead:
+
+1. Create a project at [neon.com](https://neon.com) and copy its connection string (`postgresql://...`).
+2. In Render, open your service, then **Environment**, and add `DATABASE_URL` with that string. For a new deployment, choose **New Blueprint** (`render.yaml`) and fill it in when asked.
+3. After the redeploy, the log should say `storage: Postgres`. Create your API keys after that point.
+
+API keys, disabled models and usage history then survive sleeps and redeploys. Request logs are kept in memory only.
+
+If the database can't be reached at startup, the server stops instead of starting with no keys. Don't use Render's own free Postgres for this: it expires after 30 days.
+
+Treat `DATABASE_URL` as a password. The database holds your API keys in readable form.
 
 ---
 
