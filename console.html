@@ -255,6 +255,29 @@
         <div id="ranking" class="split" style="margin-block-start:14px"></div>
       </div>
       <div class="panel">
+        <div class="row between">
+          <div>
+            <h2>Egress routes</h2>
+            <p id="egressInfo" class="muted"></p>
+          </div>
+          <div class="row">
+            <select id="egressStrategy" aria-label="Egress routing strategy" style="inline-size:auto">
+              <option value="priority-round-robin">Priority round-robin</option>
+              <option value="least-used">Least used</option>
+              <option value="fastest">Fastest</option>
+            </select>
+            <button id="checkEgress" type="button">Run checks</button>
+          </div>
+        </div>
+        <div id="egressTable" class="scroll" style="margin-block-start:12px"></div>
+        <form id="egressForm" class="keyform" style="margin-block-start:14px">
+          <label class="field">Proxy URL <input id="egressUrl" type="url" placeholder="http://user:pass@host:8080" required></label>
+          <label class="field">Label <input id="egressLabel" type="text" maxlength="64" placeholder="Optional"></label>
+          <label class="field">Priority <input id="egressPriority" type="number" step="1" placeholder="0"></label>
+          <button class="primary" type="submit">Add route</button>
+        </form>
+      </div>
+      <div class="panel">
         <label class="field" style="max-inline-size:320px;margin-block-end:8px">Filter models
           <input id="modelFilter" type="search">
         </label>
@@ -304,7 +327,7 @@
         <h2>Auto models</h2>
         <div id="autoTable"></div>
       </div>
-      <p class="muted">Each answer carries <code>x-routed-model</code>, <code>x-route-reason</code> and <code>x-route-attempts</code> headers, so you can see what was used.</p>
+      <p class="muted">Each answer carries <code>x-routed-model</code>, <code>x-route-egress</code>, <code>x-route-reason</code> and <code>x-route-attempts</code> headers, so you can see what was used.</p>
     </section>
   </main>
 </div>
@@ -403,7 +426,7 @@ function render() {
   if (S.apiOpen) warnings.push('The API accepts requests without a key. Create an API key to lock it.');
   $('notice').hidden = !warnings.length;
   $('notice').textContent = warnings.join(' ');
-  renderPicker(); renderUsage(); renderModels(); renderKeys(); renderLogs(); renderCode();
+  renderPicker(); renderUsage(); renderModels(); renderEgress(); renderKeys(); renderLogs(); renderCode();
   if (focusId && document.activeElement?.id !== focusId) $(focusId)?.focus();
 }
 
@@ -414,7 +437,7 @@ function renderPicker() {
     const option = (value, title, text) => h('label', null,
       h('input', { type: 'radio', name: 'mode', value, onchange: pickChanged }), title, h('small', null, text));
     $('modes').append(...S.autoModels.map((a) => option(a.id, labels[a.id] || a.id, a.description)),
-      option('manual', 'Specific model', 'Always use one model, with no fallback'));
+      option('manual', 'Specific model', 'Use one model; other providers step in only if it is rate limited'));
     const isAuto = S.autoModels.some((a) => a.id === saved);
     $('modes').querySelector('[value="' + (isAuto ? saved : 'manual') + '"]').checked = true;
   }
@@ -491,6 +514,48 @@ function renderModels() {
     ]), S.models.length ? 'No model matches that filter.' : 'No models yet. Select Sync now to load them.'));
 }
 
+async function egressAct(name, body) {
+  try {
+    const res = await call(name, { method: 'POST', body: JSON.stringify(body || {}) });
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.error?.message || 'HTTP ' + res.status);
+    S.egress = await res.json();
+    renderEgress();
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+function egressStatus(r) {
+  if (!r.enabled) return h('span', { class: 'muted' }, 'Off');
+  if (r.probeCooldownSeconds) return h('span', { class: 'bad' }, 'Down, ' + r.probeCooldownSeconds + ' s');
+  if (r.probeOk === true) return h('span', { class: 'good' }, 'Healthy' + (r.probeLatencyMs ? ' (' + r.probeLatencyMs + ' ms)' : ''));
+  return h('span', { class: 'muted' }, 'Unchecked');
+}
+const fmtBytes = (b) => !b ? '–' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : b >= 1024 ? (b / 1024).toFixed(1) + ' KB' : b + ' B';
+function renderEgress() {
+  const e = S.egress;
+  if (!e) return;
+  $('egressStrategy').value = e.strategy;
+  const parts = [e.healthyCount + ' of ' + e.routeCount + ' healthy'];
+  if (e.lastCheckAt) parts.push('checked ' + new Date(e.lastCheckAt).toLocaleTimeString());
+  if (e.feedConfigured) parts.push('feed active');
+  if (e.ipCheckConfigured) parts.push('IP check active');
+  if (e.lastCheckError) parts.push('Problem: ' + e.lastCheckError);
+  $('egressInfo').textContent = parts.join(' · ');
+  $('egressTable').replaceChildren(table(['Route', 'Exit IP', 'Check', 'Usage', 'Cooldowns', { sr: 'Actions' }],
+    e.routes.map((r) => {
+      const cds = Object.entries(r.cooldowns || {}).map(([p, c]) => p + ' (' + c.status + ', ' + c.seconds + 's)').join(', ');
+      return [
+        h('td', { class: !r.enabled && 'off' }, r.label, h('span', { class: 'muted mono' }, (r.direct ? 'direct host' : r.maskedUrl || 'proxy') + (r.rotating ? ' · rotating' : '') + (r.priority ? ' · p' + r.priority : '') + ' · ' + r.source)),
+        r.currentIp ? h('td', null, h('code', null, r.currentIp), r.ipChangedAt && h('span', { class: 'muted' }, 'since ' + new Date(r.ipChangedAt).toLocaleTimeString())) : '–',
+        egressStatus(r),
+        r.totalRequests ? fmt(r.totalRequests) + ' req · ' + fmtBytes(r.totalBytes) : '–',
+        cds ? h('span', { class: 'warn' }, cds) : '–',
+        r.source === 'manual' ? h('div', { class: 'row' },
+          h('button', { type: 'button', onclick: () => egressAct('egress/update', { toggleId: r.id }) }, r.enabled ? 'Turn off' : 'Turn on'),
+          h('button', { type: 'button', class: 'quiet bad', onclick: () => egressAct('egress/update', { removeId: r.id }) }, 'Remove')) : '',
+      ];
+    }), 'Only direct host egress is configured.'));
+}
+
 function renderKeys() {
   $('keyTable').replaceChildren(table(['Name', 'Key', 'Limits', { num: 'Today' }, 'Status', { sr: 'Actions' }],
     S.apiKeys.map((k) => [
@@ -520,7 +585,7 @@ function renderLogs() {
     S.requests.map((r) => [
       h('td', null, new Date(r.time).toLocaleTimeString(), h('span', { class: 'muted' }, r.key)),
       r.requested,
-      h('td', null, r.model || '–', h('span', { class: 'muted' }, r.attempts.length > 1 ? 'after ' + r.attempts.slice(0, -1).join(', ') : r.why)),
+      h('td', null, (r.model || '–') + (r.egress && r.egress !== 'direct' ? ' · ' + r.egress : ''), h('span', { class: 'muted' }, r.attempts.length > 1 ? 'after ' + r.attempts.slice(0, -1).join(', ') : r.why)),
       h('span', { class: r.status === 200 ? 'good' : r.status === 499 ? 'muted' : 'bad' }, r.status === 200 ? 'OK' : r.status === 499 ? 'Stopped' : 'Error ' + r.status),
       secs(r.ttftMs), secs(r.totalMs), fmt(r.tokensIn + r.tokensOut), r.tokensPerSec ? r.tokensPerSec + ' tok/s' : '–',
     ]), 'No requests since the server started.'));
@@ -662,6 +727,20 @@ $('sync').addEventListener('click', async () => {
   $('sync').disabled = true;
   if (await act('sync')) toast(S.lastSyncError ? 'Synced with problems' : 'Models synced');
   $('sync').disabled = false;
+});
+$('egressStrategy').addEventListener('change', () => egressAct('egress/update', { strategy: $('egressStrategy').value }));
+$('checkEgress').addEventListener('click', async () => {
+  $('checkEgress').disabled = true;
+  if (await egressAct('egress/check')) toast(S.egress?.lastCheckError ? 'Checks ran with problems' : 'Egress checks updated');
+  $('checkEgress').disabled = false;
+});
+$('egressForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const upsert = { url: $('egressUrl').value.trim(), label: $('egressLabel').value.trim() || undefined, priority: Number($('egressPriority').value) || 0 };
+  if (await egressAct('egress/update', { upsert, runCheck: true })) {
+    e.target.reset();
+    toast('Egress route added');
+  }
 });
 $('keyForm').addEventListener('submit', async (e) => {
   e.preventDefault();

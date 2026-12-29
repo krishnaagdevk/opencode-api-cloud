@@ -29,9 +29,31 @@ For each request the router:
 3. Lowers models used heavily in the last minute, so no single quota drains first. A conversation tends to stay on the model that started it.
 4. On a rate limit, error, empty answer or timeout, tries the next model (4 attempts at most). The failed model rests for the time the provider asked for in `Retry-After`, or an increasing backoff.
 
-Fallback works until the first token is sent. If a model breaks later in a stream, the client gets an error event. Naming a specific model never falls back.
+Fallback works until the first token is sent. If a model breaks later in a stream, the client gets an error event. If a provider refuses the request (401 or 403), its other models are skipped. A specific model falls back only when it is rate limited or refused, and only to other providers' models; `x-routed-model` shows which one answered.
 
-Responses carry `x-routed-model`, `x-route-reason` and `x-route-attempts` headers.
+Responses carry `x-routed-model`, `x-route-egress`, `x-route-reason` and `x-route-attempts` headers.
+
+## Dynamic egress & IP routing
+
+To avoid a single host IP stalling traffic when upstream checks update or rate limits hit, configure an outbound HTTP/HTTPS proxy pool:
+
+| Variable | Purpose |
+|---|---|
+| `EGRESS_PROXIES` | Comma/newline-separated proxy URLs, or JSON array of `{ id?, label?, url, providers?, priority?, enabled? }` |
+| `EGRESS_INCLUDE_DIRECT` | Keep direct host egress as a fallback (default `true`) |
+| `EGRESS_STRATEGY` | `priority-round-robin` (default), `least-used`, or `fastest` |
+| `EGRESS_MAX_ATTEMPTS` | Max egress routes tried per model before moving on (default `3`) |
+| `EGRESS_FEED_URL` | Optional URL polled for updated dynamic routes (JSON or newline-separated URLs) |
+| `EGRESS_FEED_TOKEN` | Optional bearer token for `EGRESS_FEED_URL` |
+| `EGRESS_IP_CHECK_URL` | Optional IP check endpoint (JSON `{ ip }` or plain text) to detect IP changes per route |
+| `EGRESS_CHECK_INTERVAL_MS` | Active check interval (default `60000` when a feed or IP check URL is set, else `0`) |
+
+How routing reacts when checks change:
+
+- On IP-scoped errors (`429`, `403`, `408`, `502`, `503`, `504`, network failure), that `(provider, route)` cools down and the request immediately retries another healthy egress route for the same provider before moving to another model or provider.
+- Auth failures (`401`) never rotate egress routes; they rest the provider's models immediately.
+- Whenever a route's public IP changes (via `EGRESS_IP_CHECK_URL` or webhook report) or a failing check recovers, IP-scoped cooldowns clear immediately so traffic routes onto the fresh IP right away.
+- Proxy credentials are stripped before logging or returning state from the admin API.
 
 ## Providers
 
@@ -97,6 +119,8 @@ To run the two-copy tests, use a scratch database, because they drop its tables:
 | `GET /admin/api/state` | Admin | Everything the console shows |
 | `POST /admin/api/{sync,toggle-auto,toggle-model,chat,logs/clear}` | Admin | Console actions |
 | `POST /admin/api/keys/{create,toggle,delete}` | Admin | Key management. Create takes `{"label","rpm","rpd"}` |
+| `GET /admin/api/egress` | Admin | Redacted egress route pool, IPs, and check health |
+| `POST /admin/api/egress/{update,report,check}` | Admin | Push updated routes, report IP/health check results immediately, or run probes |
 
 Send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`. The API is open only while no key has ever been created and `API_KEY` is unset.
 

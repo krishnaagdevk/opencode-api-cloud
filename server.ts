@@ -13,6 +13,19 @@ import {
   rank,
   type StoredModel,
 } from "./router";
+import {
+  EgressRouter,
+  isIpScopedFailure,
+  normalizeStrategy,
+  parseIpResponse,
+  parseProxyList,
+  redactProxyUrl,
+  validateProxyUrl,
+  type CheckReport,
+  type EgressRoute,
+  type EgressRouteInput,
+  type PersistedEgressState,
+} from "./egress";
 import { fileStore, postgresStore, type Count, type Store } from "./store";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -35,6 +48,24 @@ const FIRST_EVENT_TIMEOUT_MS = Number(
   process.env.FIRST_EVENT_TIMEOUT_MS || 60_000,
 );
 const MAX_ATTEMPTS = 4;
+const EGRESS_MAX_ATTEMPTS = Math.max(1, Math.min(10, Number(process.env.EGRESS_MAX_ATTEMPTS || 3)));
+const EGRESS_PROXIES = (process.env.EGRESS_PROXIES || "").trim();
+const EGRESS_INCLUDE_DIRECT = process.env.EGRESS_INCLUDE_DIRECT !== "false";
+const EGRESS_DIRECT_PRIORITY = Number.isFinite(Number(process.env.EGRESS_DIRECT_PRIORITY))
+  ? Math.round(Number(process.env.EGRESS_DIRECT_PRIORITY))
+  : -1;
+const EGRESS_STRATEGY = normalizeStrategy(process.env.EGRESS_STRATEGY);
+const EGRESS_FEED_URL = (process.env.EGRESS_FEED_URL || "").trim();
+const EGRESS_FEED_TOKEN = (process.env.EGRESS_FEED_TOKEN || "").trim();
+const EGRESS_IP_CHECK_URL = (process.env.EGRESS_IP_CHECK_URL || "").trim();
+const EGRESS_CHECK_INTERVAL_MS = Math.max(
+  0,
+  Number(
+    process.env.EGRESS_CHECK_INTERVAL_MS ??
+      (EGRESS_FEED_URL || EGRESS_IP_CHECK_URL ? 60_000 : 0),
+  ),
+);
+const EGRESS_REACTIVE_MIN_INTERVAL_MS = 15_000;
 const USAGE_DAYS = 30;
 const USER_AGENT = "opencode/latest/2.4.5/cli";
 
@@ -148,6 +179,7 @@ interface RequestRecord {
   key: string;
   requested: string;
   model: string;
+  egress?: string;
   why: string;
   status: number;
   attempts: string[];
@@ -309,6 +341,7 @@ async function tryDb<T>(job: () => Promise<T>): Promise<T | undefined> {
 // app still lets the database sleep.
 const CONFIG_MAX_AGE_MS = 5000;
 let stateVersion = "";
+let egressVersion = "";
 let configCheckedAt = 0;
 let checking: Promise<unknown> | null = null;
 async function refreshConfig(maxAgeMs = CONFIG_MAX_AGE_MS): Promise<void> {
@@ -316,10 +349,17 @@ async function refreshConfig(maxAgeMs = CONFIG_MAX_AGE_MS): Promise<void> {
   if (!shared || (!checking && Date.now() - configCheckedAt < maxAgeMs)) return;
   checking ??= tryDb(() =>
     inOrder(async () => {
-      const fresh = await shared.changedSince("state", stateVersion);
-      if (fresh) {
-        Object.assign(state, parseConfig(fresh.json));
-        stateVersion = fresh.version;
+      const [freshState, freshEgress] = await Promise.all([
+        shared.changedSince("state", stateVersion),
+        shared.changedSince("egress", egressVersion),
+      ]);
+      if (freshState) {
+        Object.assign(state, parseConfig(freshState.json));
+        stateVersion = freshState.version;
+      }
+      if (freshEgress) {
+        applyPersistedEgress(freshEgress.json);
+        egressVersion = freshEgress.version;
       }
     }),
   ).finally(() => {
@@ -379,6 +419,230 @@ function addUnsaved({ period, name, n }: Count): void {
 
 const store = await openStore();
 const state = await loadState();
+const egress = new EgressRouter();
+egress.setConfig({
+  includeDirect: EGRESS_INCLUDE_DIRECT,
+  directPriority: EGRESS_DIRECT_PRIORITY,
+  strategy: EGRESS_STRATEGY,
+  feedUrl: EGRESS_FEED_URL,
+});
+if (EGRESS_PROXIES) {
+  const envRoutes = parseProxyList(EGRESS_PROXIES, "env");
+  egress.replaceRoutes(envRoutes, "env");
+}
+
+let lastEgressCheckAt: string | null = null;
+let lastEgressCheckError: string | null = null;
+let lastReactiveCheckMs = 0;
+
+function applyPersistedEgress(json: string | null): void {
+  if (!json) return;
+  try {
+    const parsed = JSON.parse(json) as Partial<PersistedEgressState>;
+    egress.loadPersistedState(parsed);
+  } catch (err) {
+    addLog(`Failed to parse saved egress state: ${errText(err)}`);
+  }
+}
+
+async function loadEgressState(): Promise<void> {
+  const saved = (await store.load("egress")) ?? (await files.load("egress"));
+  applyPersistedEgress(saved);
+}
+
+function changeEgress(change: () => unknown): Promise<void> {
+  return inOrder(async () => {
+    if (!store.shared) {
+      change();
+      return store.save("egress", JSON.stringify(egress.getPersistedState()));
+    }
+    const before = JSON.stringify(egress.getPersistedState());
+    try {
+      egressVersion = await store.shared.update("egress", (json) => {
+        if (json) applyPersistedEgress(json);
+        change();
+        return JSON.stringify(egress.getPersistedState());
+      });
+    } catch (err) {
+      applyPersistedEgress(before);
+      throw err;
+    }
+  }).catch((err) => {
+    addLog(`Failed to save egress state: ${errText(err)}`);
+    throw err;
+  });
+}
+
+function activeFeedUrl(): string {
+  return egress.getPersistedState().feedUrl || EGRESS_FEED_URL;
+}
+
+function fetchViaRoute(
+  url: string,
+  init: RequestInit,
+  route?: EgressRoute,
+): Promise<Response> {
+  if (!route?.proxyUrl) return fetch(url, init);
+  return fetch(url, { ...init, proxy: route.proxyUrl } as RequestInit);
+}
+
+function logEgressOutcomes(reason: string, outcomes: ReturnType<EgressRouter["applyCheckResult"]>[]): void {
+  for (const o of outcomes) {
+    if (!o.found) continue;
+    if (o.ipChanged) {
+      addLog(
+        `Egress ${o.id} IP changed (${reason}): ${o.previousIp} -> ${o.currentIp}` +
+          (o.clearedProviders.length ? `, cleared cooldowns for ${o.clearedProviders.join(", ")}` : ""),
+      );
+    }
+    if (o.recovered) addLog(`Egress ${o.id} recovered (${reason}), routing restored`);
+    if (o.degraded) addLog(`Egress ${o.id} degraded (${reason}), routing away`);
+  }
+}
+
+async function doEgressCheck(reason: string, probeProviders = false): Promise<void> {
+  const errors: string[] = [];
+  const feedUrl = activeFeedUrl();
+  if (feedUrl) {
+    try {
+      const headers: Record<string, string> = {};
+      if (EGRESS_FEED_TOKEN) headers.Authorization = `Bearer ${EGRESS_FEED_TOKEN}`;
+      const res = await fetch(feedUrl, {
+        headers,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const next = parseProxyList(await res.text(), "feed");
+      const diff = egress.replaceRoutes(next, "feed");
+      if (diff.added.length || diff.removed.length || diff.changed.length) {
+        await changeEgress(() => egress.replaceRoutes(next, "feed")).catch(() => undefined);
+        addLog(
+          `Egress feed (${reason}): +${diff.added.length} -${diff.removed.length} ~${diff.changed.length} routes`,
+        );
+      }
+    } catch (err) {
+      errors.push(`feed: ${errText(err)}`);
+    }
+  }
+
+  const routes = egress.allRoutes().filter((r) => r.enabled);
+  const outcomes: ReturnType<EgressRouter["applyCheckResult"]>[] = [];
+  if (EGRESS_IP_CHECK_URL) {
+    await Promise.all(
+      routes.map(async (route) => {
+        const start = Date.now();
+        try {
+          const res = await fetchViaRoute(
+            EGRESS_IP_CHECK_URL,
+            { signal: AbortSignal.timeout(10_000) },
+            route,
+          );
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const ip = parseIpResponse(await res.text());
+          if (!ip) throw new Error("response did not contain a valid IP");
+          outcomes.push(
+            egress.applyCheckResult({
+              id: route.id,
+              ok: true,
+              ip,
+              latencyMs: Date.now() - start,
+            }),
+          );
+        } catch (err) {
+          errors.push(`${route.label}: ${errText(err)}`);
+          outcomes.push(
+            egress.applyCheckResult({
+              id: route.id,
+              ok: false,
+              latencyMs: Date.now() - start,
+              error: errText(err),
+            }),
+          );
+        }
+      }),
+    );
+  } else if (probeProviders && PROVIDERS.length > 0) {
+    await Promise.all(
+      routes.map(async (route) => {
+        const provider = PROVIDERS.find(
+          (p) => !route.providers?.length || route.providers.includes(p.id),
+        );
+        if (!provider) return;
+        const start = Date.now();
+        try {
+          const res = await fetchViaRoute(
+            provider.modelsUrl,
+            {
+              headers: upstreamHeaders(provider),
+              signal: AbortSignal.timeout(10_000),
+            },
+            route,
+          );
+          // 401 means the API key failed, not the egress route itself.
+          const routeOk = res.ok || res.status === 401;
+          outcomes.push(
+            egress.applyCheckResult({
+              id: route.id,
+              ok: routeOk,
+              status: res.status,
+              latencyMs: Date.now() - start,
+              error: routeOk ? undefined : `HTTP ${res.status}`,
+              retryAfterMs: parseRetryAfter(res.headers.get("retry-after")),
+            }),
+          );
+        } catch (err) {
+          errors.push(`${route.label}: ${errText(err)}`);
+          outcomes.push(
+            egress.applyCheckResult({
+              id: route.id,
+              ok: false,
+              latencyMs: Date.now() - start,
+              error: errText(err),
+            }),
+          );
+        }
+      }),
+    );
+  }
+
+  lastEgressCheckAt = new Date().toISOString();
+  lastEgressCheckError = errors.join("; ") || null;
+  logEgressOutcomes(reason, outcomes);
+  // Persist check snapshots only when a meaningful transition occurred, keeping idle DBs asleep.
+  if (outcomes.some((o) => o.ipChanged || o.recovered || o.degraded)) {
+    await changeEgress(() => undefined).catch(() => undefined);
+  }
+}
+
+let egressChecking: Promise<void> | null = null;
+function runEgressCheck(reason: string, probeProviders = false): Promise<void> {
+  egressChecking ??= doEgressCheck(reason, probeProviders).finally(() => {
+    egressChecking = null;
+  });
+  return egressChecking;
+}
+
+function triggerReactiveEgressCheck(reason: string): void {
+  if (!activeFeedUrl() && !EGRESS_IP_CHECK_URL) return;
+  const now = Date.now();
+  if (now - lastReactiveCheckMs < EGRESS_REACTIVE_MIN_INTERVAL_MS) return;
+  lastReactiveCheckMs = now;
+  void runEgressCheck(reason);
+}
+
+function getEgressPayload() {
+  return {
+    ...egress.snapshot(),
+    feedUrl: redactProxyUrl(activeFeedUrl()) ?? null,
+    ipCheckConfigured: Boolean(EGRESS_IP_CHECK_URL),
+    checkIntervalSeconds: Math.round(EGRESS_CHECK_INTERVAL_MS / 1000),
+    maxAttemptsPerModel: EGRESS_MAX_ATTEMPTS,
+    lastCheckAt: lastEgressCheckAt,
+    lastCheckError: lastEgressCheckError,
+  };
+}
+
+await loadEgressState();
 // Shared, so an admin signed in through one copy is signed in on all. Includes the password, so
 // changing it signs everyone out.
 const SESSION_SIGNING_KEY = crypto
@@ -661,23 +925,54 @@ async function syncModels(reason: string): Promise<void> {
   const errors: string[] = [];
   const lists = await Promise.all(
     PROVIDERS.map(async (p) => {
-      try {
-        const res = await fetch(p.modelsUrl, {
-          headers: upstreamHeaders(p),
-          signal: AbortSignal.timeout(20_000),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const parsed = (await res.json()) as { data?: Record<string, any>[] };
-        const models = (Array.isArray(parsed?.data) ? parsed.data : [])
-          .map((m) => normalizeModel(m, p))
-          .filter((m): m is StoredModel => m !== null);
-        if (models.length === 0) throw new Error("returned no usable models");
-        return models;
-      } catch (err) {
-        errors.push(`${p.name}: ${errText(err)}`);
-        // One provider being down must not drop its known models.
-        return state.cachedModels.filter((m) => providerOf(m) === p);
+      const sel = egress.select(p.id);
+      const candidates = sel.ready.length ? sel.ready.slice(0, EGRESS_MAX_ATTEMPTS) : sel.eligible.slice(0, 1);
+      let lastErr: unknown;
+      for (const route of candidates.length ? candidates : [undefined]) {
+        try {
+          if (route) egress.markStart(p.id, route.id);
+          const started = Date.now();
+          const res = await fetchViaRoute(
+            p.modelsUrl,
+            {
+              headers: upstreamHeaders(p),
+              signal: AbortSignal.timeout(20_000),
+            },
+            route,
+          );
+          if (!res.ok) {
+            if (route) {
+              egress.markFailure(
+                p.id,
+                route.id,
+                res.status,
+                parseRetryAfter(res.headers.get("retry-after")),
+                `HTTP ${res.status}`,
+              );
+            }
+            if (isIpScopedFailure(res.status) && route !== candidates.at(-1)) {
+              lastErr = new Error(`HTTP ${res.status}`);
+              continue;
+            }
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const parsed = (await res.json()) as { data?: Record<string, any>[] };
+          const models = (Array.isArray(parsed?.data) ? parsed.data : [])
+            .map((m) => normalizeModel(m, p))
+            .filter((m): m is StoredModel => m !== null);
+          if (models.length === 0) throw new Error("returned no usable models");
+          if (route) egress.markSuccess(p.id, route.id, Date.now() - started);
+          return models;
+        } catch (err) {
+          lastErr = err;
+          if (route && err instanceof Error && !/^HTTP \d+$/.test(err.message)) {
+            egress.markFailure(p.id, route.id, 0, 0, errText(err));
+          }
+        }
       }
+      errors.push(`${p.name}: ${errText(lastErr)}`);
+      // One provider being down must not drop its known models.
+      return state.cachedModels.filter((m) => providerOf(m) === p);
     }),
   );
   const apply = () => {
@@ -898,6 +1193,7 @@ async function openModel(
   body: ChatBody,
   sesId: string,
   clientSignal: AbortSignal,
+  route?: EgressRoute,
 ): Promise<Opened | Failure> {
   const provider = providerOf(model)!;
   const abort = new AbortController();
@@ -910,12 +1206,16 @@ async function openModel(
     return { status, message, retryAfterMs };
   };
   try {
-    const res = await fetch(provider.chatUrl, {
-      method: "POST",
-      headers: upstreamHeaders(provider, sesId),
-      body: buildUpstreamBody(body, model),
-      signal: abort.signal,
-    });
+    const res = await fetchViaRoute(
+      provider.chatUrl,
+      {
+        method: "POST",
+        headers: upstreamHeaders(provider, sesId),
+        body: buildUpstreamBody(body, model),
+        signal: abort.signal,
+      },
+      route,
+    );
     if (!res.ok || !res.body) {
       const text = await res.text();
       let message = text.slice(0, 500) || `HTTP ${res.status}`;
@@ -1105,7 +1405,13 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
   const attempts: string[] = [];
   let why = "model chosen by client";
 
-  const finish = (status: number, model: string, m?: Meter, openedAt = begun) => {
+  const finish = (
+    status: number,
+    model: string,
+    m?: Meter,
+    openedAt = begun,
+    egressLabel?: string,
+  ) => {
     const end = Date.now();
     const tokensOut = m?.usage?.completion_tokens ?? Math.ceil((m?.chars ?? 0) / 4);
     const tokensIn = m ? (m.usage?.prompt_tokens ?? 0) : 0;
@@ -1121,6 +1427,7 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
       key: caller.label,
       requested,
       model,
+      egress: egressLabel,
       why,
       status,
       attempts,
@@ -1184,73 +1491,155 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
   const sesId = generateSessionId();
   const limitedProviders = new Map<string, number>();
   let last: Failure = { status: 502, message: "No attempt made", retryAfterMs: 0 };
+  let lastEgressLabel: string | undefined;
 
   while (queue.length && attempts.length < MAX_ATTEMPTS) {
     const model = queue.shift()!;
-    attempts.push(model.id);
-    markStart(model.id);
-    const up = await openModel(model, body, sesId, req.signal);
+    const pid = model.provider ?? "opencode";
+    const routeSel = egress.select(pid);
+    const routeCandidates = routeSel.ready.slice(0, EGRESS_MAX_ATTEMPTS);
 
-    if ("status" in up) last = up;
-    else {
-      const headers: Record<string, string> = {
-        ...limits,
-        "x-request-id": requestId,
-        "x-routed-model": model.id,
-        "x-route-reason": why,
-        "x-route-attempts": String(attempts.length),
+    if (routeCandidates.length === 0) {
+      const wait = routeSel.cooling[0]?.retryAfterMs ?? 0;
+      const coolingStatus = routeSel.cooling[0]?.status ?? 503;
+      last = {
+        status: coolingStatus,
+        message: `All egress routes for ${pid} are cooling down after errors or failed checks.`,
+        retryAfterMs: wait,
       };
-      const { stream, meter } = relay(up, wantsUsage, (m) => {
-        if (m.clientGone) return finish(499, model.id, m, up.startedAt);
-        if (m.error) markFailure(model.id, m.error.status);
-        else markSuccess(model.id, m.firstTokenAt ? m.firstTokenAt - up.startedAt : 0);
-        // A buffered answer that broke is retried below, so it isn't this request's outcome yet.
-        if (wantsStream || !m.error)
-          finish(m.error?.status ?? 200, model.id, m, up.startedAt);
-      });
-      if (isAuto) {
-        sticky.delete(convo);
-        sticky.set(convo, model.id);
-        if (sticky.size > 500) sticky.delete(sticky.keys().next().value!);
-      }
-      if (wantsStream)
-        return new Response(stream, {
-          headers: {
-            ...corsHeaders(),
-            ...headers,
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache",
-          },
+      addLog(`${model.id} skipped: ${last.message}`);
+      triggerReactiveEgressCheck("all-routes-cooling");
+      continue;
+    }
+
+    let openedFailed = false;
+    let routeTry = 0;
+    const routeQueue = [...routeCandidates];
+    const reqBytes = JSON.stringify(body).length;
+    while (routeQueue.length > 0 && routeTry < EGRESS_MAX_ATTEMPTS && attempts.length < MAX_ATTEMPTS) {
+      const route = routeQueue.shift()!;
+      routeTry++;
+      attempts.push(model.id);
+      lastEgressLabel = route.label;
+      egress.markStart(pid, route.id);
+      egress.recordBytes(route.id, reqBytes);
+      markStart(model.id);
+      const up = await openModel(model, body, sesId, req.signal, route);
+
+      if ("status" in up) {
+        last = up;
+        openedFailed = true;
+      } else {
+        openedFailed = false;
+        const headers: Record<string, string> = {
+          ...limits,
+          "x-request-id": requestId,
+          "x-routed-model": model.id,
+          "x-route-egress": route.label,
+          "x-route-reason": why,
+          "x-route-attempts": String(attempts.length),
+        };
+        const { stream, meter } = relay(up, wantsUsage, (m) => {
+          const ttft = m.firstTokenAt ? m.firstTokenAt - up.startedAt : 0;
+          if (m.chars > 0) egress.recordBytes(route.id, m.chars);
+          if (m.clientGone) return finish(499, model.id, m, up.startedAt, route.label);
+          if (m.error) {
+            egress.markFailure(pid, route.id, m.error.status, m.error.retryAfterMs, m.error.message);
+            markFailure(model.id, m.error.status);
+          } else {
+            egress.markSuccess(pid, route.id, ttft);
+            markSuccess(model.id, ttft);
+          }
+          // A buffered answer that broke is retried below, so it isn't this request's outcome yet.
+          if (wantsStream || !m.error)
+            finish(m.error?.status ?? 200, model.id, m, up.startedAt, route.label);
         });
-      const answer = await collectSseToJson(stream);
-      if (!meter.error) return jsonResponse(200, answer, headers);
-      last = meter.error;
+        if (isAuto) {
+          sticky.delete(convo);
+          sticky.set(convo, model.id);
+          if (sticky.size > 500) sticky.delete(sticky.keys().next().value!);
+        }
+        if (wantsStream)
+          return new Response(stream, {
+            headers: {
+              ...corsHeaders(),
+              ...headers,
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache",
+            },
+          });
+        const answer = await collectSseToJson(stream);
+        if (!meter.error) return jsonResponse(200, answer, headers);
+        last = meter.error;
+      }
+
+      if (req.signal.aborted) {
+        finish(499, model.id, undefined, begun, route.label);
+        return errorResponse(499, "Client closed the request.", "client_closed");
+      }
+
+      if (openedFailed) {
+        egress.markFailure(pid, route.id, last.status, last.retryAfterMs, last.message);
+      }
+      addLog(`${model.id} via ${route.label} failed (${last.status}): ${last.message.slice(0, 200)}`);
+
+      if (last.status === 429 || last.status === 403) {
+        triggerReactiveEgressCheck(`upstream-${last.status}`);
+      }
+
+      // Rotating gateways pick a fresh IP per connection: re-roll once more before moving on.
+      if (
+        isIpScopedFailure(last.status) &&
+        route.rotating &&
+        routeQueue.length === 0 &&
+        routeTry < EGRESS_MAX_ATTEMPTS &&
+        attempts.length < MAX_ATTEMPTS
+      ) {
+        routeQueue.push(route);
+      }
+
+      // Immediately rotate to another healthy egress route for IP-scoped failures before moving on.
+      if (isIpScopedFailure(last.status) && routeQueue.length > 0 && attempts.length < MAX_ATTEMPTS) {
+        addLog(`Rotating egress route for ${model.id} after ${last.status} on ${route.label}`);
+        continue;
+      }
+      break;
     }
 
-    if (req.signal.aborted) {
-      finish(499, model.id);
-      return errorResponse(499, "Client closed the request.", "client_closed");
-    }
-    if ("status" in up) markFailure(model.id, last.status, last.retryAfterMs);
-    addLog(`${model.id} failed (${last.status}): ${last.message.slice(0, 200)}`);
+    // Only bench the model globally when we've exhausted healthy egress routes or hit a non-IP error.
+    if (openedFailed) markFailure(model.id, last.status, last.retryAfterMs);
 
-    if (last.status === 429) {
+    const refused = last.status === 401 || last.status === 403;
+    if (last.status === 429 || refused) {
+      // A refused key or client is the provider saying no: leave it for this request.
       // Quotas are often shared across a provider's models: try others first, and stop after two refusals.
-      const pid = model.provider ?? "opencode";
-      const hits = (limitedProviders.get(pid) ?? 0) + 1;
+      // A bad key, or OpenCode turning this client away across all available egress routes, covers every
+      // model there: rest them all, so later requests don't keep knocking. Other providers' 403s can be
+      // about one model or prompt.
+      if (last.status === 401 || (refused && pid === "opencode")) {
+        for (const m of models)
+          if (m.id !== model.id && (m.provider ?? "opencode") === pid) markFailure(m.id, last.status);
+      }
+      const hits = refused ? 2 : (limitedProviders.get(pid) ?? 0) + 1;
       limitedProviders.set(pid, hits);
       const same = queue.filter((m) => (m.provider ?? "opencode") === pid);
       queue = queue.filter((m) => !same.includes(m)).concat(hits < 2 ? same : []);
+      // A named model has no queue of its own: carry on with the other providers' models.
+      if (!isAuto && queue.length === 0) {
+        const others = models.filter((m) => (m.provider ?? "opencode") !== pid);
+        queue = rank(others, analyze(body)).ready;
+        if (queue.length) why = `${requested} is ${refused ? "refused" : "rate limited"}`;
+      }
     }
   }
 
-  finish(last.status, attempts.at(-1) ?? "");
+  finish(last.status, attempts.at(-1) ?? "", undefined, begun, lastEgressLabel);
   const extra: Record<string, string> = { ...limits, "x-request-id": requestId };
   if (last.retryAfterMs)
     extra["retry-after"] = String(Math.ceil(last.retryAfterMs / 1000));
   return errorResponse(
     last.status,
-    isAuto && attempts.length > 1
+    attempts.length > 1
       ? `Tried ${attempts.join(", ")}. Last error: ${last.message}`
       : last.message,
     last.status === 429
@@ -1278,6 +1667,7 @@ function getAdminStatePayload() {
     storageAtRisk: store.kind === "file" && Boolean(process.env.RENDER),
     apiOpen: !ENV_API_KEY && state.apiKeys.length === 0,
     providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name })),
+    egress: getEgressPayload(),
     apiKeys: state.apiKeys.map((k) => ({ ...k, usedToday: today().keys[k.id] ?? 0 })),
     usage: state.usage,
     requests,
@@ -1368,6 +1758,12 @@ const consoleHtml = fs
 setInterval(() => {
   if (state.autoUpdate) void syncOnce("schedule");
 }, DEFAULT_SYNC_INTERVAL_MS);
+if (EGRESS_CHECK_INTERVAL_MS > 0) {
+  setInterval(() => {
+    if (activeFeedUrl() || EGRESS_IP_CHECK_URL) void runEgressCheck("schedule");
+  }, EGRESS_CHECK_INTERVAL_MS);
+  if (activeFeedUrl() || EGRESS_IP_CHECK_URL) void runEgressCheck("startup");
+}
 if (state.cachedModels.length === 0 || state.autoUpdate) void syncOnce("startup");
 
 for (const sig of ["SIGINT", "SIGTERM"] as const)
@@ -1392,8 +1788,18 @@ const server = Bun.serve({
     const route = url.pathname.replace(/^\/openai(?=\/v1\/)/, "");
     if (req.method === "OPTIONS")
       return new Response(null, { status: 204, headers: corsHeaders() });
-    if (req.method === "GET" && route === "/health")
-      return jsonResponse(200, { status: "ok", service: "opencode-api-cloud" });
+    if (req.method === "GET" && route === "/health") {
+      const eg = egress.snapshot();
+      return jsonResponse(200, {
+        status: "ok",
+        service: "opencode-api-cloud",
+        egress: {
+          healthy: eg.healthyCount,
+          total: eg.routeCount,
+          strategy: eg.strategy,
+        },
+      });
+    }
     if (req.method === "GET" && (route === "/" || route === "/admin"))
       return new Response(consoleHtml, {
         headers: {
@@ -1420,6 +1826,107 @@ const server = Bun.serve({
       if (req.method === "GET" && name === "state") {
         await Promise.all([refreshConfig(0), refreshUsage()]);
         return jsonResponse(200, getAdminStatePayload());
+      }
+      if (req.method === "GET" && name === "egress") {
+        await refreshConfig(0);
+        return jsonResponse(200, getEgressPayload());
+      }
+      if (req.method === "POST" && name === "egress/check") {
+        await refreshConfig(0);
+        await runEgressCheck("manual", true);
+        return jsonResponse(200, getEgressPayload());
+      }
+      if (req.method === "POST" && name === "egress/report") {
+        const body = (await req.json().catch(() => null)) as
+          | (CheckReport & { checks?: CheckReport[] })
+          | null;
+        const checks = Array.isArray(body?.checks)
+          ? body.checks
+          : body?.id
+            ? [body]
+            : [];
+        if (checks.length === 0) {
+          return errorResponse(
+            400,
+            "Provide `{ id, ok?, ip?, latencyMs?, error?, resetCooldowns? }` or `{ checks: [...] }`.",
+            "invalid_request_error",
+          );
+        }
+        let outcomes: ReturnType<EgressRouter["applyCheckResult"]>[] = [];
+        try {
+          await changeEgress(() => {
+            outcomes = checks.map((c) => egress.applyCheckResult(c));
+          });
+        } catch {
+          // Still apply locally if shared storage is temporarily unreachable.
+          outcomes = checks.map((c) => egress.applyCheckResult(c));
+        }
+        logEgressOutcomes("report", outcomes);
+        return jsonResponse(200, { outcomes, ...getEgressPayload() });
+      }
+      if (req.method === "POST" && name === "egress/update") {
+        const body = (await req.json().catch(() => null)) as Record<string, any> | null;
+        if (!body || typeof body !== "object") {
+          return errorResponse(400, "Request body must be a JSON object.", "invalid_request_error");
+        }
+        if (typeof body.feedUrl === "string" && body.feedUrl.trim() && !validateProxyUrl(body.feedUrl)) {
+          return errorResponse(400, "`feedUrl` must be an http:// or https:// URL.", "invalid_request_error");
+        }
+        try {
+          await changeEgress(() => {
+            if (typeof body.includeDirect === "boolean") {
+              egress.setConfig({ includeDirect: body.includeDirect });
+            }
+            if (typeof body.strategy === "string") {
+              egress.setConfig({ strategy: normalizeStrategy(body.strategy) });
+            }
+            if (typeof body.feedUrl === "string") {
+              egress.setConfig({ feedUrl: body.feedUrl.trim() });
+            } else if (body.clearFeed === true) {
+              egress.setConfig({ feedUrl: "" });
+            }
+            if (Array.isArray(body.routes)) {
+              const existing = new Map(
+                egress.getPersistedState().routes.map((r) => [r.id, r]),
+              );
+              const next = parseProxyList(
+                JSON.stringify(
+                  (body.routes as EgressRouteInput[]).map((r) => {
+                    const prev = r?.id ? existing.get(r.id) : undefined;
+                    return prev && !r.proxyUrl && !r.url ? { ...prev, ...r } : r;
+                  }),
+                ),
+                "manual",
+              );
+              egress.replaceRoutes(next, "manual");
+            }
+            if (body.upsert && typeof body.upsert === "object") {
+              const added = egress.upsertManualRoute(body.upsert as EgressRouteInput);
+              if (!added) throw new Error("Invalid egress route URL or payload.");
+            }
+            if (typeof body.removeId === "string" && body.removeId) {
+              egress.removeManualRoute(body.removeId);
+            }
+            if (typeof body.toggleId === "string" && body.toggleId) {
+              egress.toggleManualRoute(body.toggleId);
+            }
+          });
+        } catch (err) {
+          const msg = errText(err);
+          if (msg.startsWith("Invalid egress")) {
+            return errorResponse(400, msg, "invalid_request_error");
+          }
+          return errorResponse(
+            503,
+            store.shared
+              ? "The egress change could not be saved, so it was not made. Check the database and try again."
+              : "Changed egress for now, but it could not be saved, so a restart will undo it.",
+            "storage_error",
+          );
+        }
+        addLog(`Egress routes updated (${egress.snapshot().routeCount} total)`);
+        if (body.runCheck === true) await runEgressCheck("update", true);
+        return jsonResponse(200, getEgressPayload());
       }
       // The playground uses the admin session, so no API key has to reach the page.
       if (req.method === "POST" && name === "chat")
@@ -1458,6 +1965,11 @@ const server = Bun.serve({
 addLog(`[opencode-api-cloud] listening on http://${HOST}:${server.port}`);
 addLog(`  storage: ${store.kind === "postgres" ? "Postgres" : `files in ${DATA_DIR}`}`);
 addLog(`  providers: ${PROVIDERS.map((p) => p.name).join(", ") || "none configured"}`);
+addLog(
+  `  egress: ${egress.snapshot().routeCount} route(s) (${egress.snapshot().strategy})` +
+    (activeFeedUrl() ? ", dynamic feed enabled" : "") +
+    (EGRESS_IP_CHECK_URL ? ", IP check enabled" : ""),
+);
 addLog(
   `  auth: ${ENV_API_KEY || state.apiKeys.length ? "enabled" : "open (create an API key or set API_KEY)"}`,
 );

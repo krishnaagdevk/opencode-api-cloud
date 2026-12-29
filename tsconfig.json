@@ -8,5 +8,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["server.ts", "router.ts", "store.ts", "router.test.ts", "limits.test.ts"]
+  "include": ["server.ts", "router.ts", "egress.ts", "store.ts", "router.test.ts", "egress.test.ts", "limits.test.ts"]
 }

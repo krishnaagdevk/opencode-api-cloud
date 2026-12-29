@@ -21,3 +21,22 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      # Optional: dynamic outbound egress / IP rotation pool for cloud deployments.
+      - key: EGRESS_PROXIES
+        sync: false
+      - key: EGRESS_INCLUDE_DIRECT
+        sync: false
+      - key: EGRESS_DIRECT_PRIORITY
+        sync: false
+      - key: EGRESS_STRATEGY
+        sync: false
+      - key: EGRESS_MAX_ATTEMPTS
+        sync: false
+      - key: EGRESS_FEED_URL
+        sync: false
+      - key: EGRESS_FEED_TOKEN
+        sync: false
+      - key: EGRESS_IP_CHECK_URL
+        sync: false
+      - key: EGRESS_CHECK_INTERVAL_MS
+        sync: false

@@ -29,7 +29,7 @@ afterAll(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-async function start(databaseUrl = ""): Promise<string> {
+async function start(databaseUrl = "", extraEnv: Record<string, string> = {}): Promise<string> {
   const probe = Bun.serve({ port: 0, fetch: () => new Response() });
   const port = probe.port;
   await probe.stop(true);
@@ -48,6 +48,7 @@ async function start(databaseUrl = ""): Promise<string> {
         DATABASE_URL: databaseUrl,
         OPENCODE_ENABLED: "false",
         CUSTOM_BASE_URL: `http://127.0.0.1:${provider.port}`,
+        ...extraEnv,
       },
       stdout: "ignore",
       stderr: "inherit",
@@ -95,6 +96,36 @@ test("one copy: one slot left admits one request", async () => {
   await awayFromMinuteEnd();
   expect(await burst([a], (await newKey(a, "day", { rpd: 1 })).key, 2)).toBe(1);
   expect(await burst([a], (await newKey(a, "minute", { rpm: 1 })).key, 2)).toBe(1);
+}, 40_000);
+
+test("a rate-limited named model falls back to another provider", async () => {
+  const limited = Bun.serve({
+    port: 0,
+    fetch: (req) =>
+      req.url.endsWith("/models")
+        ? Response.json({ data: [{ id: "a-free" }, { id: "b-free" }] })
+        : Response.json({ error: { message: "limit reached" } }, { status: 429, headers: { "retry-after": "3910" } }),
+  });
+  const ask = (base: string) =>
+    fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "a-free", messages: [{ role: "user", content: "hi" }] }),
+    });
+  const url = `http://127.0.0.1:${limited.port}`;
+  const env = { OPENCODE_ENABLED: "true", MODELS_URL: `${url}/models`, CHAT_URL: `${url}/chat` };
+  try {
+    const res = await ask(await start("", env));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-routed-model")).toBe("custom/fake");
+    expect(res.headers.get("x-route-attempts")).toBe("2");
+
+    // Nowhere else to go: the refusal is reported, not retried on the same provider.
+    const alone = await ask(await start("", { ...env, CUSTOM_BASE_URL: "" }));
+    expect(alone.status).toBe(429);
+    expect(alone.headers.get("retry-after")).toBe("3910");
+  } finally {
+    limited.stop(true);
+  }
 }, 40_000);
 
 test.skipIf(!DB)("two copies act as one", async () => {
