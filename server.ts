@@ -13,7 +13,7 @@ import {
   rank,
   type StoredModel,
 } from "./router";
-import { fileStore, postgresStore, type Store } from "./store";
+import { fileStore, postgresStore, type Count, type Store } from "./store";
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -130,6 +130,8 @@ interface DayUsage {
   keys: Record<string, number>;
 }
 
+const USAGE_TOTALS = ["requests", "errors", "tokensIn", "tokensOut"] as const;
+
 interface PersistedState {
   autoUpdate: boolean;
   disabledModels: string[];
@@ -159,7 +161,6 @@ interface RequestRecord {
 const startedAt = Date.now();
 const logs: string[] = [];
 const requests: RequestRecord[] = [];
-const SESSION_SIGNING_KEY = crypto.randomBytes(32);
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 function createAdminSessionToken(): string {
@@ -210,11 +211,10 @@ async function openStore(): Promise<Store> {
   }
 }
 
-async function loadState(): Promise<PersistedState> {
-  // First start with a database: carry over whatever the local file has.
-  const config = (await store.load("state")) ?? (await files.load("state"));
-  const usage = await store.load("usage");
-  const parsed: Partial<PersistedState> = JSON.parse(config ?? "{}");
+type Config = Omit<PersistedState, "usage">;
+
+function parseConfig(json: string | null): Config {
+  const parsed: Partial<Config> = JSON.parse(json ?? "{}");
   const list = <T>(v: T[] | undefined) => (Array.isArray(v) ? v : []);
   return {
     autoUpdate: parsed.autoUpdate ?? true,
@@ -223,41 +223,188 @@ async function loadState(): Promise<PersistedState> {
     lastSyncError: parsed.lastSyncError ?? null,
     cachedModels: list(parsed.cachedModels),
     apiKeys: list(parsed.apiKeys),
-    usage: usage ? JSON.parse(usage) : (parsed.usage ?? {}),
   };
 }
 
-// Keys and usage are saved apart: on a redeploy the old instance is still counting requests,
-// and its usage saves must not put back an outdated list of keys.
+function configJson(): string {
+  const { usage, ...config } = state;
+  return JSON.stringify(config);
+}
+
+async function loadState(): Promise<PersistedState> {
+  // First start with a database: carry over whatever the local file has.
+  const config = (await store.load("state")) ?? (await files.load("state"));
+  const saved = await store.load("usage");
+  const usage: PersistedState["usage"] = saved
+    ? JSON.parse(saved)
+    : (JSON.parse(config ?? "{}").usage ?? {});
+  if (!store.shared) return { ...parseConfig(config), usage };
+  const old = Object.entries(usage).flatMap(([period, u]) =>
+    [
+      ...USAGE_TOTALS.map((name) => ({ period, name: name as string, n: u[name] ?? 0 })),
+      ...Object.entries(u.models).map(([id, n]) => ({ period, name: `models:${id}`, n })),
+      ...Object.entries(u.keys).map(([id, n]) => ({ period, name: `keys:${id}`, n })),
+    ],
+  );
+  await store.shared.importOnce(old);
+  return { ...parseConfig(config), usage: usageFrom(await store.shared.days()) };
+}
+
+// Saves run one at a time, in order.
 let writes: Promise<unknown> = Promise.resolve();
-function save(id: "state" | "usage"): Promise<void> {
-  const next = writes.then(() => {
-    const { usage, ...config } = state;
-    return store.save(id, JSON.stringify(id === "usage" ? usage : config));
-  });
-  writes = next.catch((err) => addLog(`Failed to save ${id}: ${errText(err)}`));
+function inOrder<T>(job: () => Promise<T>): Promise<T> {
+  const next = writes.then(job);
+  writes = next.catch(() => undefined);
   return next;
+}
+
+/** Changes keys or settings and saves them. With a database, starts from what other copies saved. */
+function changeConfig(change: () => unknown): Promise<void> {
+  return inOrder(async () => {
+    if (!store.shared) {
+      change();
+      return store.save("state", configJson());
+    }
+    const before = configJson();
+    try {
+      stateVersion = await store.shared.update("state", (json) => {
+        if (json) Object.assign(state, parseConfig(json));
+        change();
+        return configJson();
+      });
+    } catch (err) {
+      Object.assign(state, parseConfig(before));
+      throw err;
+    }
+  }).catch((err) => {
+    addLog(`Failed to save state: ${errText(err)}`);
+    throw err;
+  });
+}
+
+// While the database is unreachable, each copy carries on alone instead of stalling every request.
+const DB_TIMEOUT_MS = 5000;
+const DB_RETRY_MS = 30_000;
+let dbDownUntil = 0;
+async function tryDb<T>(job: () => Promise<T>): Promise<T | undefined> {
+  if (Date.now() < dbDownUntil) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      job(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timed out")), DB_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (err) {
+    dbDownUntil = Date.now() + DB_RETRY_MS;
+    addLog(`Database unavailable, limits are per copy for now: ${errText(err)}`);
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Other copies' key and settings changes. Checked when requests arrive, not on a timer, so an idle
+// app still lets the database sleep.
+const CONFIG_MAX_AGE_MS = 5000;
+let stateVersion = "";
+let configCheckedAt = 0;
+let checking: Promise<unknown> | null = null;
+async function refreshConfig(maxAgeMs = CONFIG_MAX_AGE_MS): Promise<void> {
+  const { shared } = store;
+  if (!shared || (!checking && Date.now() - configCheckedAt < maxAgeMs)) return;
+  checking ??= tryDb(() =>
+    inOrder(async () => {
+      const fresh = await shared.changedSince("state", stateVersion);
+      if (fresh) {
+        Object.assign(state, parseConfig(fresh.json));
+        stateVersion = fresh.version;
+      }
+    }),
+  ).finally(() => {
+    configCheckedAt = Date.now();
+    checking = null;
+  });
+  await checking;
+}
+
+/** Totals from every copy, plus what this one hasn't saved yet. */
+async function refreshUsage(): Promise<void> {
+  const { shared } = store;
+  if (!shared) return;
+  await tryDb(() =>
+    inOrder(async () => {
+      const saved = await shared.days();
+      state.usage = usageFrom([...saved, ...unsaved.values()]);
+    }),
+  );
+}
+
+// Counts not yet added to the database. Copies add to the totals; none overwrites them.
+let unsaved = new Map<string, Count>();
+let prunedOn = "";
+
+function saveUsage(): Promise<void> {
+  return inOrder(async () => {
+    if (!store.shared) return store.save("usage", JSON.stringify(state.usage));
+    const batch = unsaved;
+    unsaved = new Map();
+    try {
+      if (batch.size) await store.shared.add([...batch.values()]);
+    } catch (err) {
+      for (const c of batch.values()) addUnsaved(c);
+      throw err;
+    }
+    const day = dayOf(Date.now());
+    if (prunedOn === day) return;
+    const now = Date.now();
+    await store.shared.prune(dayOf(now - USAGE_DAYS * 86_400_000), minuteOf(now - 3_600_000));
+    prunedOn = day;
+  }).catch((err) => addLog(`Failed to save usage: ${errText(err)}`)); // the next request tries again
 }
 
 let usageTimer: ReturnType<typeof setTimeout> | null = null;
 function saveUsageSoon(): void {
   usageTimer ??= setTimeout(() => {
     usageTimer = null;
-    save("usage").catch(() => undefined); // logged in save(); the next request tries again
+    void saveUsage();
   }, 5000);
+}
+
+function addUnsaved({ period, name, n }: Count): void {
+  const id = `${period} ${name}`;
+  unsaved.set(id, { period, name, n: (unsaved.get(id)?.n ?? 0) + n });
 }
 
 const store = await openStore();
 const state = await loadState();
+// Shared, so an admin signed in through one copy is signed in on all. Includes the password, so
+// changing it signs everyone out.
+const SESSION_SIGNING_KEY = crypto
+  .createHmac(
+    "sha256",
+    (await store.shared?.saveOnce("session-secret", crypto.randomBytes(32).toString("hex"))) ??
+      crypto.randomBytes(32),
+  )
+  .update(ADMIN_PASSWORD)
+  .digest();
 
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function today(): DayUsage {
-  const day = new Date().toISOString().slice(0, 10);
-  if (!state.usage[day]) {
-    state.usage[day] = {
+function dayOf(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function minuteOf(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 16);
+}
+
+function usageOn(all: PersistedState["usage"], day: string): DayUsage {
+  if (!all[day]) {
+    all[day] = {
       requests: 0,
       errors: 0,
       tokensIn: 0,
@@ -265,10 +412,38 @@ function today(): DayUsage {
       models: {},
       keys: {},
     };
-    for (const old of Object.keys(state.usage).sort().slice(0, -USAGE_DAYS))
-      delete state.usage[old];
+    for (const old of Object.keys(all).sort().slice(0, -USAGE_DAYS)) delete all[old];
   }
-  return state.usage[day];
+  return all[day];
+}
+
+const today = () => usageOn(state.usage, dayOf(Date.now()));
+
+/** `name` is one of USAGE_TOTALS, "models:<id>" or "keys:<id>". */
+function addTo(all: PersistedState["usage"], { period, name, n }: Count): void {
+  const u = usageOn(all, period);
+  const split = name.indexOf(":");
+  if (split < 0) {
+    u[name as (typeof USAGE_TOTALS)[number]] += n;
+    return;
+  }
+  const group = u[name.slice(0, split) as "models" | "keys"];
+  const id = name.slice(split + 1);
+  group[id] = (group[id] ?? 0) + n;
+}
+
+function usageFrom(counts: Count[]): PersistedState["usage"] {
+  const all: PersistedState["usage"] = {};
+  // Oldest first: starting a new day drops the oldest one past the limit.
+  for (const c of counts.sort((a, b) => (a.period < b.period ? -1 : 1))) addTo(all, c);
+  return all;
+}
+
+function count(name: string, n = 1): void {
+  if (!n) return;
+  const c = { period: dayOf(Date.now()), name, n };
+  addTo(state.usage, c);
+  if (store.shared) addUnsaved(c);
 }
 
 function corsHeaders(): Record<string, string> {
@@ -339,41 +514,66 @@ function isAdminAuthorized(req: Request): boolean {
 const minuteCounts = new Map<string, { minute: number; count: number }>();
 
 /** Counts this request against the key. Returns rate-limit headers, or a 429. */
-function admit(caller: Caller): Record<string, string> | Response {
+async function admit(caller: Caller): Promise<Record<string, string> | Response> {
   const now = Date.now();
-  const minute = Math.floor(now / 60_000);
-  let win = minuteCounts.get(caller.id);
-  if (!win || win.minute !== minute) win = { minute, count: 0 };
-  const usage = today();
-  const usedToday = usage.keys[caller.id] ?? 0;
-  const minuteReset = Math.ceil(((minute + 1) * 60_000 - now) / 1000);
+  const rpm = caller.rpm ?? 0;
+  const rpd = caller.rpd ?? 0;
+  const { shared } = store;
+  // Keys without limits skip the database round trip; their counts are saved in batches.
+  const taken =
+    shared && (rpm || rpd)
+      ? await tryDb(() =>
+          shared.take(
+            `keys:${caller.id}`,
+            { minute: minuteOf(now), day: dayOf(now) },
+            { rpm, rpd },
+          ),
+        )
+      : undefined;
+  if (taken && "usedToday" in taken)
+    usageOn(state.usage, dayOf(now)).keys[caller.id] = taken.usedToday;
+  const result = taken ?? takeLocal(caller, now);
+
+  const minuteReset = Math.ceil((60_000 - (now % 60_000)) / 1000);
   const dayReset = Math.ceil((86_400_000 - (now % 86_400_000)) / 1000);
-
-  if (caller.rpm && win.count >= caller.rpm)
-    return errorResponse(
-      429,
-      `Rate limit reached: ${caller.rpm} requests per minute for this key.`,
-      "rate_limit_error",
-      { "retry-after": String(minuteReset) },
-    );
-  if (caller.rpd && usedToday >= caller.rpd)
-    return errorResponse(
-      429,
-      `Daily limit reached: ${caller.rpd} requests per day for this key.`,
-      "rate_limit_error",
-      { "retry-after": String(dayReset) },
-    );
-
-  win.count++;
-  minuteCounts.set(caller.id, win);
-  usage.keys[caller.id] = usedToday + 1;
+  if ("refused" in result)
+    return result.refused === "minute"
+      ? errorResponse(
+          429,
+          `Rate limit reached: ${rpm} requests per minute for this key.`,
+          "rate_limit_error",
+          { "retry-after": String(minuteReset) },
+        )
+      : errorResponse(
+          429,
+          `Daily limit reached: ${rpd} requests per day for this key.`,
+          "rate_limit_error",
+          { "retry-after": String(dayReset) },
+        );
   const headers: Record<string, string> = {};
-  if (caller.rpd) {
-    headers["x-ratelimit-limit-requests"] = String(caller.rpd);
-    headers["x-ratelimit-remaining-requests"] = String(caller.rpd - usedToday - 1);
+  if (rpd) {
+    headers["x-ratelimit-limit-requests"] = String(rpd);
+    headers["x-ratelimit-remaining-requests"] = String(rpd - result.usedToday);
     headers["x-ratelimit-reset-requests"] = `${dayReset}s`;
   }
   return headers;
+}
+
+/** One copy's own count. Must stay synchronous: an await here would let two requests share a slot. */
+function takeLocal(
+  caller: Caller,
+  now: number,
+): { refused: "minute" | "day" } | { usedToday: number } {
+  const minute = Math.floor(now / 60_000);
+  let win = minuteCounts.get(caller.id);
+  if (!win || win.minute !== minute) win = { minute, count: 0 };
+  const usedToday = today().keys[caller.id] ?? 0;
+  if (caller.rpm && win.count >= caller.rpm) return { refused: "minute" };
+  if (caller.rpd && usedToday >= caller.rpd) return { refused: "day" };
+  win.count++;
+  minuteCounts.set(caller.id, win);
+  count(`keys:${caller.id}`);
+  return { usedToday: usedToday + 1 };
 }
 
 function generateSessionId(): string {
@@ -480,11 +680,13 @@ async function syncModels(reason: string): Promise<void> {
       }
     }),
   );
-  state.cachedModels = lists.flat();
-  state.lastSyncError = errors.join("; ") || null;
-  if (errors.length < PROVIDERS.length)
-    state.lastSyncedAt = new Date().toISOString();
-  await save("state").catch(() => undefined);
+  const apply = () => {
+    state.cachedModels = lists.flat();
+    state.lastSyncError = errors.join("; ") || null;
+    if (errors.length < PROVIDERS.length)
+      state.lastSyncedAt = new Date().toISOString();
+  };
+  await changeConfig(apply).catch(apply); // not saved, but the models are still usable here
   addLog(
     `Model sync (${reason}): ${state.cachedModels.length} models${errors.length ? `, failed: ${state.lastSyncError}` : ""}`,
   );
@@ -895,7 +1097,7 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
   const requested = String(body.model);
   const isAuto = Object.hasOwn(AUTO_MODELS, requested);
 
-  const limits = admit(caller);
+  const limits = await admit(caller);
   if (limits instanceof Response) return limits;
 
   const begun = Date.now();
@@ -905,15 +1107,14 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
 
   const finish = (status: number, model: string, m?: Meter, openedAt = begun) => {
     const end = Date.now();
-    const u = today();
     const tokensOut = m?.usage?.completion_tokens ?? Math.ceil((m?.chars ?? 0) / 4);
     const tokensIn = m ? (m.usage?.prompt_tokens ?? 0) : 0;
     const genSec = m?.firstTokenAt ? (end - m.firstTokenAt) / 1000 : 0;
-    u.requests++;
-    if (status >= 400 && status !== 499) u.errors++;
-    u.tokensIn += tokensIn;
-    u.tokensOut += tokensOut;
-    if (model) u.models[model] = (u.models[model] ?? 0) + 1;
+    count("requests");
+    if (status >= 400 && status !== 499) count("errors");
+    count("tokensIn", tokensIn);
+    count("tokensOut", tokensOut);
+    if (model) count(`models:${model}`);
     requests.unshift({
       id: requestId,
       time: new Date(begun).toISOString(),
@@ -1114,7 +1315,7 @@ const limitOf = (v: unknown) => Math.max(0, Math.floor(Number(v) || 0));
 
 /** Admin actions. Each mutates state; the caller returns the fresh payload. */
 const adminActions: Record<string, (body: Record<string, any>) => unknown> = {
-  sync: () => syncOnce("manual"),
+  sync: () => undefined, // done before this, so no other copy waits on the providers
   "toggle-auto": () => {
     state.autoUpdate = !state.autoUpdate;
     addLog(`Auto-update models toggled ${state.autoUpdate ? "ON" : "OFF"}`);
@@ -1172,7 +1373,7 @@ if (state.cachedModels.length === 0 || state.autoUpdate) void syncOnce("startup"
 for (const sig of ["SIGINT", "SIGTERM"] as const)
   process.on(sig, () => {
     // Usage is saved on a delay; don't lose the last few seconds.
-    void (usageTimer ? save("usage").catch(() => undefined) : writes).then(() =>
+    void (usageTimer ? saveUsage() : writes).then(() =>
       process.exit(0),
     );
   });
@@ -1216,20 +1417,24 @@ const server = Bun.serve({
       if (!isAdminAuthorized(req))
         return errorResponse(401, "Unauthorized admin request", "authentication_error");
       const name = route.slice("/admin/api/".length);
-      if (req.method === "GET" && name === "state")
+      if (req.method === "GET" && name === "state") {
+        await Promise.all([refreshConfig(0), refreshUsage()]);
         return jsonResponse(200, getAdminStatePayload());
+      }
       // The playground uses the admin session, so no API key has to reach the page.
       if (req.method === "POST" && name === "chat")
         return handleChat(req, { id: "playground", label: "Playground" });
       if (req.method === "POST" && Object.hasOwn(adminActions, name)) {
         const body = (await req.json().catch(() => null)) ?? {};
-        await adminActions[name](body as Record<string, any>);
+        if (name === "sync") await syncOnce("manual");
         try {
-          await save("state");
+          await changeConfig(() => adminActions[name](body as Record<string, any>));
         } catch {
           return errorResponse(
             503,
-            "Changed for now, but it could not be saved, so a restart will undo it. Check the database and try again.",
+            store.shared
+              ? "The change could not be saved, so it was not made. Check the database and try again."
+              : "Changed for now, but it could not be saved, so a restart will undo it.",
             "storage_error",
           );
         }
@@ -1238,6 +1443,7 @@ const server = Bun.serve({
       return errorResponse(404, "Unknown admin endpoint", "not_found_error");
     }
 
+    await refreshConfig();
     const caller = authenticate(req);
     if (!caller)
       return errorResponse(401, "Invalid or missing API key", "authentication_error");

@@ -70,6 +70,19 @@ If the database can't be reached at startup, the server stops instead of startin
 
 Treat `DATABASE_URL` as a password. The database holds your API keys in readable form.
 
+## Running several copies
+
+Give every copy the same `DATABASE_URL`, `ADMIN_PASSWORD` and provider keys. They then share:
+
+- **Limits:** per-minute and per-day limits are checked and counted in one database step, so the last slot goes to one request, whichever copy gets it. Each request from a key with limits costs one database round trip; keys without limits skip it.
+- **Usage, API keys, disabled models and admin sign-ins.** A key created, disabled or deleted on one copy takes effect on the others within about 5 seconds.
+
+Logs, recent requests and model health stay separate per copy. If the database becomes unreachable, each copy enforces limits by itself and tries the database again after 30 seconds.
+
+Without `DATABASE_URL`, run one copy only.
+
+To run the two-copy tests, use a scratch database, because they drop its tables: `TEST_DATABASE_URL=postgres://... bun test`.
+
 ---
 
 ## Endpoints
