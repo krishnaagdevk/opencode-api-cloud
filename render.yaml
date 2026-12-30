@@ -12,6 +12,9 @@ services:
       # Neon Postgres connection string. Without it, keys are erased on every sleep.
       - key: DATABASE_URL
         sync: false
+      # Reuse the answer to an identical request for this many seconds. 0 = off.
+      - key: CACHE_TTL_SECONDS
+        value: "86400"
       # Optional: add any of these to widen the auto-routing pool.
       - key: GROQ_API_KEY
         sync: false

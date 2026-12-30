@@ -48,6 +48,9 @@ const FIRST_EVENT_TIMEOUT_MS = Number(
   process.env.FIRST_EVENT_TIMEOUT_MS || 60_000,
 );
 const MAX_ATTEMPTS = 4;
+// Answers to identical requests are reused for this long. 0 (the default) = off.
+const CACHE_TTL_MS = Math.max(0, Number(process.env.CACHE_TTL_SECONDS) || 0) * 1000;
+const CACHE_MAX_ENTRIES = 500;
 const EGRESS_MAX_ATTEMPTS = Math.max(1, Math.min(10, Number(process.env.EGRESS_MAX_ATTEMPTS || 3)));
 const EGRESS_PROXIES = (process.env.EGRESS_PROXIES || "").trim();
 const EGRESS_INCLUDE_DIRECT = process.env.EGRESS_INCLUDE_DIRECT !== "false";
@@ -1284,6 +1287,9 @@ interface Meter {
   usage?: { prompt_tokens?: number; completion_tokens?: number };
   error?: Failure;
   clientGone: boolean;
+  content: string;
+  reasoning: string;
+  finishReason?: string;
 }
 
 /** Relays an opened stream to the client while measuring it. onEnd runs exactly once. */
@@ -1292,7 +1298,7 @@ function relay(
   keepUsage: boolean,
   onEnd: (m: Meter) => void,
 ): { stream: ReadableStream<Uint8Array>; meter: Meter } {
-  const meter: Meter = { firstTokenAt: 0, chars: 0, clientGone: false };
+  const meter: Meter = { firstTokenAt: 0, chars: 0, clientGone: false, content: "", reasoning: "" };
   const encoder = new TextEncoder();
 
   const readLine = (line: string): boolean => {
@@ -1305,8 +1311,11 @@ function relay(
     }
     meter.error ??= errorOf(d) ?? undefined;
     if (d.usage) meter.usage = d.usage;
+    meter.finishReason = d.choices?.[0]?.finish_reason ?? meter.finishReason;
     const delta = d.choices?.[0]?.delta;
     if (delta) {
+      meter.content += delta.content ?? "";
+      meter.reasoning += delta.reasoning_content ?? delta.reasoning ?? "";
       const n =
         (delta.content?.length ?? 0) +
         (delta.reasoning_content ?? delta.reasoning ?? "").length +
@@ -1376,6 +1385,72 @@ function conversationKey(body: ChatBody, caller: Caller): string {
     .digest("hex");
 }
 
+// Response cache. ponytail: in memory, so per copy and empty after a restart, and identical requests that
+// arrive before the first answer all go upstream. Move it into the Store if the hit rate matters.
+interface Cached {
+  expires: number;
+  model: string;
+  content: string;
+  reasoning: string;
+}
+const answers = new Map<string, Cached>();
+
+/** Null when the request mustn't be cached. Per API key, so keys never see each other's answers. */
+function cacheKey(body: ChatBody, caller: Caller): string | null {
+  // Tool calls depend on the outside world, and only the first of several choices is kept.
+  if (!CACHE_TTL_MS || body.tools || body.functions || Number(body.n) > 1) return null;
+  const { stream, stream_options, user, ...asked } = body;
+  return crypto.createHash("sha256").update(JSON.stringify([caller.id, asked])).digest("hex");
+}
+
+function remember(key: string, answer: Omit<Cached, "expires">): void {
+  answers.delete(key);
+  answers.set(key, { ...answer, expires: Date.now() + CACHE_TTL_MS });
+  if (answers.size > CACHE_MAX_ENTRIES) answers.delete(answers.keys().next().value!);
+}
+
+function cachedResponse(
+  hit: Cached,
+  requestId: string,
+  stream: boolean,
+  wantsUsage: boolean,
+  headers: Record<string, string>,
+): Response {
+  const base = {
+    id: `chatcmpl-${requestId.slice(4)}`,
+    created: Math.floor(Date.now() / 1000),
+    model: hit.model,
+  };
+  const message = {
+    role: "assistant",
+    content: hit.content,
+    ...(hit.reasoning && { reasoning_content: hit.reasoning }),
+  };
+  const usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }; // nothing was spent
+  if (!stream)
+    return jsonResponse(
+      200,
+      { ...base, object: "chat.completion", choices: [{ index: 0, message, finish_reason: "stop" }], usage },
+      headers,
+    );
+  const chunk = (extra: object) =>
+    `data: ${JSON.stringify({ ...base, object: "chat.completion.chunk", ...extra })}\n\n`;
+  return new Response(
+    chunk({ choices: [{ index: 0, delta: message, finish_reason: null }] }) +
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) +
+      (wantsUsage ? chunk({ choices: [], usage }) : "") +
+      "data: [DONE]\n\n",
+    {
+      headers: {
+        ...corsHeaders(),
+        ...headers,
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+      },
+    },
+  );
+}
+
 async function handleChat(req: Request, caller: Caller): Promise<Response> {
   let body: ChatBody;
   try {
@@ -1441,7 +1516,30 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
     saveUsageSoon();
   };
 
+  const wantsStream = body.stream === true;
+  const wantsUsage =
+    !wantsStream ||
+    (body.stream_options as { include_usage?: boolean } | undefined)
+      ?.include_usage === true;
   const models = await enabledModels();
+
+  const key = cacheKey(body, caller);
+  // "Cache-Control: no-cache" asks for a fresh answer, which then replaces the saved one.
+  const fresh = req.headers.get("cache-control")?.includes("no-cache");
+  const hit = key && !fresh ? answers.get(key) : undefined;
+  if (hit && hit.expires > begun && models.some((m) => m.id === hit.model)) {
+    why = "cache hit";
+    finish(200, hit.model);
+    return cachedResponse(hit, requestId, wantsStream, wantsUsage, {
+      ...limits,
+      "x-request-id": requestId,
+      "x-routed-model": hit.model,
+      "x-route-reason": why,
+      "x-route-attempts": "0",
+      "x-cache": "hit",
+    });
+  }
+
   let queue: StoredModel[];
   let convo = "";
   if (isAuto) {
@@ -1483,11 +1581,6 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
     queue = [model];
   }
 
-  const wantsStream = body.stream === true;
-  const wantsUsage =
-    !wantsStream ||
-    (body.stream_options as { include_usage?: boolean } | undefined)
-      ?.include_usage === true;
   const sesId = generateSessionId();
   const limitedProviders = new Map<string, number>();
   let last: Failure = { status: 502, message: "No attempt made", retryAfterMs: 0 };
@@ -1538,6 +1631,7 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
           "x-route-egress": route.label,
           "x-route-reason": why,
           "x-route-attempts": String(attempts.length),
+          ...(key && { "x-cache": "miss" }),
         };
         const { stream, meter } = relay(up, wantsUsage, (m) => {
           const ttft = m.firstTokenAt ? m.firstTokenAt - up.startedAt : 0;
@@ -1550,6 +1644,9 @@ async function handleChat(req: Request, caller: Caller): Promise<Response> {
             egress.markSuccess(pid, route.id, ttft);
             markSuccess(model.id, ttft);
           }
+          // Only complete answers, and never another model's under the name the client asked for.
+          if (key && !m.error && m.finishReason === "stop" && m.content && (isAuto || model.id === requested))
+            remember(key, { model: model.id, content: m.content, reasoning: m.reasoning });
           // A buffered answer that broke is retried below, so it isn't this request's outcome yet.
           if (wantsStream || !m.error)
             finish(m.error?.status ?? 200, model.id, m, up.startedAt, route.label);

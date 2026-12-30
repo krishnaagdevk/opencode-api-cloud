@@ -11,15 +11,17 @@ const procs: Bun.Subprocess[] = [];
 // Also the working directory, so the servers can't pick up this project's .env.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "limits-"));
 
+let asked = 0; // chat requests that reached the provider
 const provider = Bun.serve({
   port: 0,
-  fetch: (req) =>
-    req.url.endsWith("/models")
-      ? Response.json({ data: [{ id: "fake" }] })
-      : new Response(
-          'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-          { headers: { "content-type": "text/event-stream" } },
-        ),
+  fetch: (req) => {
+    if (req.url.endsWith("/models")) return Response.json({ data: [{ id: "fake" }] });
+    asked++;
+    return new Response(
+      'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  },
 });
 
 afterAll(async () => {
@@ -96,6 +98,51 @@ test("one copy: one slot left admits one request", async () => {
   await awayFromMinuteEnd();
   expect(await burst([a], (await newKey(a, "day", { rpd: 1 })).key, 2)).toBe(1);
   expect(await burst([a], (await newKey(a, "minute", { rpm: 1 })).key, 2)).toBe(1);
+}, 40_000);
+
+test("a repeated question is answered from the cache", async () => {
+  const a = await start("", { CACHE_TTL_SECONDS: "60" });
+  const one = await newKey(a, "one", { rpd: 5 });
+  const two = await newKey(a, "two", {});
+  const ask = async (key: string, question: string, extra: object = {}, headers: object = {}) => {
+    const res = await fetch(`${a}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, ...headers },
+      body: JSON.stringify({ model: "custom/fake", messages: [{ role: "user", content: question }], ...extra }),
+    });
+    return { status: res.status, cache: res.headers.get("x-cache"), text: await res.text() };
+  };
+  const before = asked;
+  expect((await ask(one.key, "what is a closure?")).cache).toBe("miss");
+  const again = await ask(one.key, "what is a closure?");
+  expect(again.cache).toBe("hit");
+  expect(JSON.parse(again.text).choices[0].message.content).toBe("hi");
+  // A streaming client gets the same answer as events.
+  const streamed = await ask(one.key, "what is a closure?", { stream: true });
+  expect(streamed.cache).toBe("hit");
+  expect(streamed.text).toContain('"content":"hi"');
+  expect(streamed.text).toEndWith("data: [DONE]\n\n");
+  expect(asked - before).toBe(1);
+
+  // Another question, other settings, another key and "no-cache" all reach the provider.
+  expect((await ask(one.key, "what is a promise?")).cache).toBe("miss");
+  expect((await ask(two.key, "what is a closure?")).cache).toBe("miss");
+  expect((await ask(two.key, "what is a closure?", { temperature: 1 })).cache).toBe("miss");
+  expect((await ask(two.key, "what is a closure?", {}, { "cache-control": "no-cache" })).cache).toBe("miss");
+  expect(asked - before).toBe(5);
+
+  // Cache hits still count towards the key's limit.
+  expect((await ask(one.key, "what is a closure?")).status).toBe(200);
+  expect((await ask(one.key, "what is a closure?")).status).toBe(429);
+}, 40_000);
+
+test("without CACHE_TTL_SECONDS every question reaches the provider", async () => {
+  const a = await start();
+  const { key } = await newKey(a, "plain", {});
+  const before = asked;
+  await chat(a, key);
+  await chat(a, key);
+  expect(asked - before).toBe(2);
 }, 40_000);
 
 test("a rate-limited named model falls back to another provider", async () => {

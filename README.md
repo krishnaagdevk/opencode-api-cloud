@@ -33,6 +33,15 @@ Fallback works until the first token is sent. If a model breaks later in a strea
 
 Responses carry `x-routed-model`, `x-route-egress`, `x-route-reason` and `x-route-attempts` headers.
 
+## Response cache
+
+Set `CACHE_TTL_SECONDS` to reuse the answer to an identical request for that long (off by default; `.env.example` and `render.yaml` use one day). A repeat costs no upstream tokens, but still counts towards the key's limits.
+
+- A hit needs the same API key, model, messages and settings, to the letter. A timestamp or user name in the system prompt makes every request different.
+- Responses carry `x-cache: hit` or `miss`. Send `Cache-Control: no-cache` for a fresh answer, such as a "regenerate" button.
+- Not cached: requests with tools or `n` above 1, and answers that failed or were cut off.
+- Up to 500 answers are held in memory, so each copy has its own cache and a restart empties it.
+
 ## Dynamic egress & IP routing
 
 To avoid a single host IP stalling traffic when upstream checks update or rate limits hit, configure an outbound HTTP/HTTPS proxy pool:

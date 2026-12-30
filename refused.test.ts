@@ -27,6 +27,8 @@ test("a provider that refuses is left for another one", async () => {
       OPENCODE_ENABLED: "true", MODELS_URL: `${mock.url}oc/models`, CHAT_URL: `${mock.url}oc/chat`,
       GROQ_API_KEY: "", CEREBRAS_API_KEY: "", OPENROUTER_API_KEY: "", GEMINI_API_KEY: "",
       CUSTOM_BASE_URL: `${mock.url}c`, CUSTOM_API_KEY: "x",
+      // Bun loads .env here; its proxies would add attempts and receive the test's requests.
+      EGRESS_PROXIES: "", EGRESS_IP_CHECK_URL: "", EGRESS_FEED_URL: "", EGRESS_INCLUDE_DIRECT: "true",
     },
   });
   try {
